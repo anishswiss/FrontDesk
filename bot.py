@@ -12,6 +12,11 @@ official example: github.com/pipecat-ai/pipecat-examples (twilio-chatbot/inbound
 import asyncio
 import os
 
+# Trust the Windows certificate store (antivirus / proxy certificates live there, not in certifi).
+# Must run before any library creates an SSL context.
+import truststore
+truststore.inject_into_ssl()
+
 from dotenv import load_dotenv
 from loguru import logger
 from twilio.rest import Client as TwilioClient
@@ -19,7 +24,11 @@ from twilio.rest import Client as TwilioClient
 from pipecat.adapters.llm.schemas.function_schema import FunctionSchema
 from pipecat.adapters.llm.schemas.tools_schema import ToolsSchema
 from pipecat.audio.vad.silero import SileroVADAnalyzer
-from pipecat.frames.frames import LLMRunFrame,TTSSpeakFrame, EndFrame
+from pipecat.audio.turn.smart_turn.base_smart_turn import SmartTurnParams
+from pipecat.audio.turn.smart_turn.local_smart_turn_v3 import LocalSmartTurnAnalyzerV3
+from pipecat.turns.user_stop.turn_analyzer_user_turn_stop_strategy import TurnAnalyzerUserTurnStopStrategy
+from pipecat.turns.user_turn_strategies import UserTurnStrategies
+from pipecat.frames.frames import LLMRunFrame, TTSSpeakFrame, EndFrame, FunctionCallResultProperties
 from pipecat.pipeline.pipeline import Pipeline
 from pipecat.pipeline.worker import PipelineParams, PipelineWorker
 from pipecat.processors.aggregators.llm_context import LLMContext
@@ -41,7 +50,13 @@ from pipecat.transports.websocket.fastapi import (
 )
 from pipecat.workers.runner import WorkerRunner
 
-from business.orders import get_menu_text, get_restaurant, get_restaurant_with_menu_text, save_order
+from business.orders import get_active_prompt, get_shop_with_menu_text, save_order
+from business.shop_config import get_voice_profile
+from pipecat.transcriptions.language import Language
+from business.phrase_cache import audio_to_frames, get_phrase_audio
+from business.interruption_log import InterruptionLogger
+
+CLOSING_LINE = "Your order has been received by the restaurant. Thank you, goodbye."
 
 load_dotenv(override=True)
 
@@ -49,6 +64,10 @@ twilio_client = TwilioClient(
     os.getenv("TWILIO_ACCOUNT_SID") or os.environ["TWILIO_SID"],
     os.getenv("TWILIO_AUTH_TOKEN") or os.environ["TWILIO_TOKEN"],
 )
+
+GLOBAL_VAD_ANALYZER = SileroVADAnalyzer()
+GLOBAL_TURN_ANALYZER = LocalSmartTurnAnalyzerV3(params=SmartTurnParams(stop_secs=0.8))
+
 
 # What the AI is allowed to submit once the customer confirms the order.
 ORDER_TOOL = FunctionSchema(
@@ -76,15 +95,20 @@ ORDER_TOOL = FunctionSchema(
 )
 
 
-def build_prompt(restaurant, menu_text) -> str:
+def build_prompt(restaurant, menu_text, custom_prompt=None) -> str:
     if menu_text is None and restaurant["menu"] is None:  # unknown number: fail politely
         return (
             "You are an automated phone assistant. Apologize that you cannot take "
             "orders right now, ask the caller to try again later, and say goodbye."
         )
     menu_text = menu_text or restaurant["menu"]
-    return f"""You are the automated phone assistant for an Indian Restaurant : {restaurant['name']}.
-The restaurant is busy and cannot answer, so you take orders for them.
+    if custom_prompt:  # active prompt from the shop_prompts table
+        return (custom_prompt
+                .replace("{shop_name}", restaurant["name"])
+                .replace("{menu}", menu_text))
+    kind = f"{(restaurant.get('ethnicity') or '').title()} {restaurant.get('type') or 'shop'}".strip()
+    return f"""You are the automated phone assistant for a {kind} : {restaurant['name']}.
+The shop is busy and cannot answer, so you take orders for them.
 Your words are spoken aloud: use short sentences, no lists, no special characters.
 
 The caller has already heard your greeting and has not given their name yet. Do not repeat the greeting.
@@ -97,8 +121,11 @@ and name the closest items exactly as listed, without calling them something els
 
 Collect: the customer's name, pickup or delivery, and each item with quantity and changes.
 If an item is not on the menu, say so and suggest something similar.
-Before submitting, read the full order back and ask the customer to confirm.
-Only after they confirm, call submit_order, then tell them the restaurant received it.
+Do not acknowledge or repeat details as the caller gives them; just ask the next question.
+Exception: if a name or dish was unclear, briefly check it.
+When everything is collected, read the full order back ONCE in a compact way
+(for example: two masala dosa, one mango lassi, pickup for Ravi) and ask if it is right.
+Only after they confirm, call submit_order. Do not say anything after it succeeds.
 If asked something you do not know (hours, address, allergies), say the restaurant
 will follow up. Keep every reply to one or two short sentences."""
 
@@ -112,35 +139,58 @@ async def run_bot(transport, restaurant, menu_text, inbound_number, customer_num
 
     menu_keyterms = restaurant.__getitem__("speech_hints")
     
+    profile = get_voice_profile(restaurant)   # STT/TTS language and voice from the shop's ethnicity
+    voice_id = profile["voice_id"]
+    tts_language = profile["tts_language"]
+    custom_prompt = await asyncio.to_thread(get_active_prompt, restaurant["id"])
+
     stt = DeepgramSTTService(api_key=os.getenv("DEEPGRAM_API_KEY"),
                               settings=DeepgramSTTService.Settings(
                                  model="nova-3",
-                                language="en",
+                                language=profile["stt_language"],
                                 smart_format=True,
                                 keyterm=menu_keyterms
                               ))
     tts = CartesiaTTSService(
         api_key=os.getenv("CARTESIA_API_KEY"),
-        voice_id=os.getenv("CARTESIA_VOICE_ID", "79a125e8-cd45-4c13-8a67-188112f4dd22"),
+        voice_id=voice_id,
+        settings=CartesiaTTSService.Settings(language=Language(tts_language)),
     )
+
     llm = OpenAILLMService(
         api_key=os.getenv("OPENAI_API_KEY"),
         settings=OpenAILLMService.Settings(model="gpt-4.1-mini"),
     )
 
     async def submit_order(params: FunctionCallParams):
+        print("Submitting order...")
         result = await save_order(inbound_number, customer_number, call_sid, params.arguments)
-        await params.result_callback({"result": result})
+        closing = await get_phrase_audio(CLOSING_LINE, voice_id, tts_language) if result.startswith("Order saved") else None
+        if closing:
+            # Play the pre-recorded closing line instead of paying for TTS, and skip the LLM turn.
+            await task.queue_frames(audio_to_frames(closing))
+            context.add_message({"role": "assistant", "content": CLOSING_LINE})
+            await params.result_callback(
+                {"result": result}, properties=FunctionCallResultProperties(run_llm=False)
+            )
+        else:
+            await params.result_callback({"result": result})
 
     llm.register_function("submit_order", submit_order)
 
     messages = [
-        {"role": "system", "content": build_prompt(restaurant, menu_text)}
+        {"role": "system", "content": build_prompt(restaurant, menu_text, custom_prompt)}
     ]
     context = LLMContext(messages, ToolsSchema(standard_tools=[ORDER_TOOL]))
     user_aggregator, assistant_aggregator = LLMContextAggregatorPair(
         context,
-        user_params=LLMUserAggregatorParams(vad_analyzer=SileroVADAnalyzer()),
+        user_params=LLMUserAggregatorParams(
+                    vad_analyzer=GLOBAL_VAD_ANALYZER,
+                    user_turn_strategies=UserTurnStrategies(stop=[
+                        TurnAnalyzerUserTurnStopStrategy(
+                            turn_analyzer=GLOBAL_TURN_ANALYZER)
+                    ]),
+        ),
     )
 
     pipeline = Pipeline([
@@ -148,10 +198,11 @@ async def run_bot(transport, restaurant, menu_text, inbound_number, customer_num
         stt,
         user_aggregator,
         llm,
+        #InterruptionLogger(),
         tts,
         transport.output(),
         assistant_aggregator,
-    ])
+    ])    
 
     task = PipelineWorker(
         pipeline,
@@ -176,12 +227,21 @@ async def run_bot(transport, restaurant, menu_text, inbound_number, customer_num
         )
 
     @transport.event_handler("on_client_connected")
-    async def on_connected(transport, client):        
+    async def on_connected(transport, client):
+
+        cached = await get_phrase_audio(greeting, voice_id, tts_language)
         if restaurant:
-            await task.queue_frames([TTSSpeakFrame(greeting, append_to_context=True)])
+            if cached:
+                context.add_message({"role": "assistant", "content": greeting})
+                await task.queue_frames(audio_to_frames(cached))
+            else:
+                await task.queue_frames([TTSSpeakFrame(greeting, append_to_context=True)])
         else:
             # unknown number: apologize, then end the call
-            await task.queue_frames([TTSSpeakFrame(greeting), EndFrame()])
+            if cached:
+                await task.queue_frames(audio_to_frames(cached) + [EndFrame()])
+            else:
+                await task.queue_frames([TTSSpeakFrame(greeting), EndFrame()])
 
     @transport.event_handler("on_client_disconnected")
     async def on_disconnected(transport, client):
@@ -191,6 +251,8 @@ async def run_bot(transport, restaurant, menu_text, inbound_number, customer_num
 
 
 async def bot(runner_args: RunnerArguments):
+    print("Reached bot")
+
     """Entry point called by Pipecat's runner for each incoming call."""
     transport_type, call_data = await parse_telephony_websocket(runner_args.websocket)
     if transport_type != "twilio":
@@ -207,6 +269,7 @@ async def bot(runner_args: RunnerArguments):
     customer_number = getattr(call_info, "_from", None) or getattr(call_info, "from_", None)
     logger.info(f"Call {call_sid}: to={inbound_number} from={customer_number}")
 
+
     # Database calls are blocking, so run them in a thread to keep call audio smooth.
     '''
     restaurant = await asyncio.to_thread(get_restaurant, inbound_number)
@@ -216,7 +279,7 @@ async def bot(runner_args: RunnerArguments):
     else:
         menu_text = await asyncio.to_thread(get_menu_text, restaurant["id"])
     '''
-    restaurant, menu_text = get_restaurant_with_menu_text(inbound_number)
+    restaurant, menu_text = await asyncio.to_thread(get_shop_with_menu_text, inbound_number)
 
     serializer = TwilioFrameSerializer(
         stream_sid=stream_sid,

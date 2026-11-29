@@ -31,3 +31,4 @@ DB_PATH = os.getenv("DB_PATH", "orders.db")
 
 twilio = TwilioClient(os.environ["TWILIO_SID"], os.environ["TWILIO_TOKEN"])
 app = FastAPI()
+print("Starting Front Desk")

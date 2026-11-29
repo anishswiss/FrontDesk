@@ -1,6 +1,6 @@
 """
 Business logic, independent of the voice layer (Postgres version).
-Pipecat's submit_order tool calls save_order(); database setup, restaurant lookup,
+Pipecat's submit_order tool calls save_order(); database setup, shop lookup,
 menu items and owner SMS live here too.
 
 Set DATABASE_URL in .env, e.g. postgresql://user:password@host:5432/dbname
@@ -9,6 +9,7 @@ import asyncio
 import logging
 import os
 from contextlib import closing
+import httpx
 
 import psycopg
 from dotenv import load_dotenv
@@ -36,17 +37,33 @@ Mango Lassi - $4
 """
 
 SCHEMA = [
-    """CREATE TABLE IF NOT EXISTS restaurants (
+    """CREATE TABLE IF NOT EXISTS shops (
         id SERIAL PRIMARY KEY,
         name TEXT NOT NULL,
+        type TEXT NOT NULL DEFAULT 'restaurant',   -- restaurant, grocery, salon, ...
+        ethnicity TEXT NOT NULL DEFAULT 'indian',  -- picks STT / TTS defaults (shop_config.py)
         inbound_number TEXT UNIQUE NOT NULL,   -- Twilio number calls are forwarded to
         owner_phone TEXT NOT NULL,             -- where order SMS is sent
-        menu TEXT                              -- old plain-text menu (fallback)
+        menu TEXT,                             -- old plain-text menu (fallback)
+        speech_hints TEXT[],                   -- Deepgram keyterms (menu words, names)
+        stt_language TEXT,                     -- optional overrides of the ethnicity defaults
+        tts_language TEXT,
+        tts_voice_id TEXT
     )""",
+    """CREATE TABLE IF NOT EXISTS shop_prompts (
+        id SERIAL PRIMARY KEY,
+        shop_id INTEGER NOT NULL REFERENCES shops(id),
+        kind TEXT NOT NULL DEFAULT 'system',   -- 'system' or 'greeting'
+        content TEXT NOT NULL,
+        active BOOLEAN NOT NULL DEFAULT FALSE, -- one active row per shop + kind
+        created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+    )""",
+    """CREATE UNIQUE INDEX IF NOT EXISTS one_active_prompt_per_shop_kind
+       ON shop_prompts (shop_id, kind) WHERE active""",
     """CREATE TABLE IF NOT EXISTS orders (
         id SERIAL PRIMARY KEY,
         call_id TEXT UNIQUE,                   -- prevents duplicate orders
-        restaurant_id INTEGER NOT NULL REFERENCES restaurants(id),
+        shop_id INTEGER NOT NULL REFERENCES shops(id),
         customer_phone TEXT,
         customer_name TEXT,
         order_type TEXT,
@@ -57,14 +74,14 @@ SCHEMA = [
     )""",
     """CREATE TABLE IF NOT EXISTS menu_items (
         id SERIAL PRIMARY KEY,
-        restaurant_id INTEGER NOT NULL REFERENCES restaurants(id),
+        shop_id INTEGER NOT NULL REFERENCES shops(id),
         category TEXT NOT NULL DEFAULT '',
         name TEXT NOT NULL,
         description TEXT NOT NULL DEFAULT '',
         price_cents INTEGER NOT NULL,
         available BOOLEAN NOT NULL DEFAULT TRUE,   -- FALSE = sold out / hidden from the bot
         updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
-        UNIQUE (restaurant_id, category, name)
+        UNIQUE (shop_id, category, name)
     )""",
 ]
 
@@ -79,12 +96,12 @@ def init_db():
         for stmt in SCHEMA:
             c.execute(stmt)
         num = os.getenv("SEED_INBOUND_NUMBER")
-        if num:  # seed one test restaurant from env
+        if num:  # seed one test shop from env
             c.execute(
-                """INSERT INTO restaurants (name, inbound_number, owner_phone, menu)
-                   VALUES (%s, %s, %s, %s) ON CONFLICT (inbound_number) DO NOTHING""",
-                (os.getenv("SEED_NAME", "Test Restaurant"), num,
-                 os.environ["SEED_OWNER_PHONE"], SAMPLE_MENU),
+                """INSERT INTO shops (name, type, ethnicity, inbound_number, owner_phone, menu)
+                   VALUES (%s, 'restaurant', %s, %s, %s, %s) ON CONFLICT (inbound_number) DO NOTHING""",
+                (os.getenv("SEED_NAME", "Test Restaurant"), os.getenv("SEED_ETHNICITY", "indian"),
+                 num, os.environ["SEED_OWNER_PHONE"], SAMPLE_MENU),
             )
         c.commit()
 
@@ -93,24 +110,53 @@ init_db()
 
 
 # ---------- reads (blocking: from async code call them with asyncio.to_thread) ----------
-def get_restaurant(inbound_number: str):
+def get_shop(inbound_number: str):
     with closing(db()) as c:
         return c.execute(
-            "SELECT * FROM restaurants WHERE inbound_number = %s", (inbound_number,)
+            "SELECT * FROM shops WHERE inbound_number = %s", (inbound_number,)
         ).fetchone()
 
 
-def get_menu_rows(restaurant_id: int):
+get_restaurant = get_shop   # old name, kept so existing callers and tests keep working
+
+
+def get_active_prompt(shop_id: int, kind: str = "system"):
+    """The active prompt text for a shop, or None (caller then uses the built-in default)."""
+    with closing(db()) as c:
+        row = c.execute(
+            "SELECT content FROM shop_prompts WHERE shop_id = %s AND kind = %s AND active",
+            (shop_id, kind),
+        ).fetchone()
+    return row["content"] if row else None
+
+
+def set_active_prompt(shop_id: int, content: str, kind: str = "system") -> int:
+    """Save a new prompt version and make it the active one (old versions are kept)."""
+    with closing(db()) as c:
+        c.execute(
+            "UPDATE shop_prompts SET active = FALSE WHERE shop_id = %s AND kind = %s AND active",
+            (shop_id, kind),
+        )
+        row = c.execute(
+            """INSERT INTO shop_prompts (shop_id, kind, content, active)
+               VALUES (%s, %s, %s, TRUE) RETURNING id""",
+            (shop_id, kind, content),
+        ).fetchone()
+        c.commit()
+    return row["id"]
+
+
+def get_menu_rows(shop_id: int):
     with closing(db()) as c:
         return c.execute(
-            "SELECT * FROM menu_items WHERE restaurant_id = %s ORDER BY id", (restaurant_id,)
+            "SELECT * FROM menu_items WHERE shop_id = %s ORDER BY id", (shop_id,)
         ).fetchall()
 
 
-def get_menu_text(restaurant_id: int) -> str:
-    """Available items as plain text for the AI prompt ('' if the restaurant has none)."""
+def get_menu_text(shop_id: int) -> str:
+    """Available items as plain text for the AI prompt ('' if the shop has none)."""
     groups = {}
-    for r in get_menu_rows(restaurant_id):
+    for r in get_menu_rows(shop_id):
         if r["available"]:
             groups.setdefault(r["category"] or "Menu", []).append(r)
     lines = []
@@ -126,35 +172,35 @@ def get_menu_text(restaurant_id: int) -> str:
 
 
 
-def get_restaurant_with_menu_rows(inbound_number: str):
+def get_shop_with_menu_rows(inbound_number: str):
     with closing(db()) as c:
         return c.execute(
-            '''SELECT r.id, r.name, r.menu, r.speech_hints, 
-                      m.available, m.category, m.name as "menu_item_name", 
-                      m.price_cents, m.description   
-               FROM restaurants as r 
-               INNER JOIN menu_items as m ON r.id = m.restaurant_id
-               WHERE r.inbound_number = %s''', (inbound_number,)  # Fixed SQL typo & qualified inbound_number
+            '''SELECT s.id, s.name, s.type, s.ethnicity, s.menu, s.speech_hints,
+                      s.stt_language, s.tts_language, s.tts_voice_id,
+                      m.available, m.category, m.name as "menu_item_name",
+                      m.price_cents, m.description
+               FROM shops as s
+               INNER JOIN menu_items as m ON s.id = m.shop_id
+               WHERE s.inbound_number = %s''', (inbound_number,)
         ).fetchall()
-            
-def get_restaurant_with_menu_text(inbound_number: str):
-    restaurant_with_menu_texts = get_restaurant_with_menu_rows(inbound_number)
+
+def get_shop_with_menu_text(inbound_number: str):
+    shop_with_menu_texts = get_shop_with_menu_rows(inbound_number)
 
     # Cleaned up Python conditional expression
-    if not restaurant_with_menu_texts:
+    if not shop_with_menu_texts:
         return {"id": 0}, ""
-    
+
     # Fixed item access: changed dot notation (.id) to standard dictionary keys
-    first_row = restaurant_with_menu_texts[0]
+    first_row = shop_with_menu_texts[0]
     restaurant = {
-        "id": first_row["id"],
-        "name": first_row["name"],
-        "menu": first_row["menu"],
-        "speech_hints": first_row["speech_hints"],
+        k: first_row[k]
+        for k in ("id", "name", "type", "ethnicity", "menu", "speech_hints",
+                  "stt_language", "tts_language", "tts_voice_id")
     }
-    
+
     groups = {}
-    for r in restaurant_with_menu_texts:
+    for r in shop_with_menu_texts:
         if r["available"]:
             groups.setdefault(r["category"] or "Menu", []).append(r)
             
@@ -171,8 +217,11 @@ def get_restaurant_with_menu_text(inbound_number: str):
     return restaurant, "\n".join(lines).strip()
 
 
+get_restaurant_with_menu_text = get_shop_with_menu_text   # old name, kept for compatibility
+
+
 # ---------- menu writes ----------
-def save_menu_items(restaurant_id: int, items: list, deactivate_missing: bool = False) -> dict:
+def save_menu_items(shop_id: int, items: list, deactivate_missing: bool = False) -> dict:
     """
     Upsert items: {category, name, description, price_cents, available(optional)}.
     Existing rows keep their 'available' flag unless the item sets it explicitly.
@@ -186,16 +235,16 @@ def save_menu_items(restaurant_id: int, items: list, deactivate_missing: bool = 
             seen.add(key)
             row = c.execute(
                 """INSERT INTO menu_items
-                   (restaurant_id, category, name, description, price_cents, available)
+                   (shop_id, category, name, description, price_cents, available)
                    VALUES (%(rid)s, %(cat)s, %(name)s, %(desc)s, %(price)s,
                            COALESCE(%(avail)s::boolean, TRUE))
-                   ON CONFLICT (restaurant_id, category, name) DO UPDATE SET
+                   ON CONFLICT (shop_id, category, name) DO UPDATE SET
                      description = EXCLUDED.description,
                      price_cents = EXCLUDED.price_cents,
                      available   = COALESCE(%(avail)s::boolean, menu_items.available),
                      updated_at  = now()
                    RETURNING (xmax = 0) AS inserted""",
-                {"rid": restaurant_id, "cat": key[0], "name": key[1],
+                {"rid": shop_id, "cat": key[0], "name": key[1],
                  "desc": it.get("description") or "", "price": int(it["price_cents"]),
                  "avail": it.get("available")},
             ).fetchone()
@@ -205,8 +254,8 @@ def save_menu_items(restaurant_id: int, items: list, deactivate_missing: bool = 
                 updated += 1
         if deactivate_missing:
             for r in c.execute(
-                "SELECT id, category, name FROM menu_items WHERE restaurant_id = %s AND available",
-                (restaurant_id,),
+                "SELECT id, category, name FROM menu_items WHERE shop_id = %s AND available",
+                (shop_id,),
             ).fetchall():
                 if (r["category"], r["name"]) not in seen:
                     c.execute("UPDATE menu_items SET available = FALSE WHERE id = %s", (r["id"],))
@@ -237,7 +286,7 @@ def _insert_order(inbound_number, customer_number, call_id, args):
         with closing(db()) as c:
             row = c.execute(
                 """INSERT INTO orders
-                   (call_id, restaurant_id, customer_phone, customer_name,
+                   (call_id, shop_id, customer_phone, customer_name,
                     order_type, items_json, notes)
                    VALUES (%s, %s, %s, %s, %s, %s, %s) RETURNING id""",
                 (call_id, rest["id"], customer_number, args.get("customer_name"),
@@ -255,6 +304,55 @@ def _mark_sms_sent(order_id):
         c.execute("UPDATE orders SET sms_sent = TRUE WHERE id = %s", (order_id,))
         c.commit()
 
+# Store your BotFather token in an environment variable or paste it here for testing
+TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "9234771894:AAEU0GQ9BT8bQLB0Hpz7CkFV2xUmMUecDLA")
+
+# Keeps background tasks alive even if the caller hangs up right away
+BACKGROUND_TASKS = set()
+
+
+async def send_telegram_message(chat_id: str, message_text: str) -> None:
+    """Sends an order alert to Telegram asynchronously."""
+    url = "https://" + "api.telegram.org" + f"/bot{TELEGRAM_BOT_TOKEN}/sendMessage"
+    payload = {
+        "chat_id": str(chat_id),
+        "text": message_text,
+    }
+    timeout = httpx.Timeout(10.0, connect=15.0)
+    attempts = 3
+    for attempt in range(1, attempts + 1):
+        try:
+            async with httpx.AsyncClient(timeout=timeout, trust_env=False) as client:
+                response = await client.post(url, json=payload)
+                response.raise_for_status()
+            return
+        except (httpx.RequestError, httpx.HTTPStatusError) as e:
+            # Retry network errors and 5xx/429; give up immediately on other 4xx.
+            if isinstance(e, httpx.HTTPStatusError):
+                code = e.response.status_code
+                if code < 500 and code != 429:
+                    raise
+            if attempt == attempts:
+                raise
+            log.warning("Telegram send attempt %d/%d failed: %r; retrying",
+                        attempt, attempts, e)
+            await asyncio.sleep(1.5 * attempt)
+
+
+async def _notify_owner_background(chat_id: str, sms_text: str, order_id: int) -> None:
+    """Runs in the background so the AI voice agent replies immediately."""
+    try:
+        await send_telegram_message(chat_id, sms_text)
+        await asyncio.to_thread(_mark_sms_sent, order_id)
+        log.info("Telegram alert sent for order %s", order_id)
+    except httpx.HTTPStatusError as e:
+        log.error("Telegram alert failed for order %s", order_id)
+        log.error(f"HTTP Error {e.response.status_code}: {e.response.text}")
+    except httpx.RequestError as e:
+        # Timeouts/connection errors often have an empty str(e), so log the type too.
+        log.error("Telegram alert network error for order %s: %r", order_id, e)
+    except Exception:
+        log.exception("Telegram alert failed for order %s", order_id)
 
 async def save_order(inbound_number: str, customer_number: str, call_id: str, args: dict) -> str:
     """Save the order, then text the owner. Returns a short message for the AI.
@@ -273,7 +371,15 @@ async def save_order(inbound_number: str, customer_number: str, call_id: str, ar
                      args.get("order_type"), args.get("items") or [],
                      args.get("special_instructions"))
     try:
-        await asyncio.to_thread(
+       
+        owner_chat_id = 8363660656
+
+        if owner_chat_id:
+            task = asyncio.create_task(_notify_owner_background(owner_chat_id, sms, order_id))
+            BACKGROUND_TASKS.add(task)
+            task.add_done_callback(BACKGROUND_TASKS.discard)
+        else:
+            await asyncio.to_thread(
             twilio.messages.create, from_=SMS_FROM, to=rest["owner_phone"], body=sms
         )
         await asyncio.to_thread(_mark_sms_sent, order_id)
