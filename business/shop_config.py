@@ -20,6 +20,10 @@ ETHNICITY_PROFILES = {
 }
 FALLBACK_PROFILE = {"stt_language": "en", "tts_language": "en"}
 
+# Spoken, then the call ends, when no shop can be loaded (unknown number or database down).
+# Pre-generate its audio with:  python -m business.phrase_cache
+APOLOGY_LINE = "Hello. I'm sorry, I can't take orders right now. Please try again later. Goodbye."
+
 
 def voice_for(ethnicity: str) -> str:
     return (

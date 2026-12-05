@@ -87,6 +87,24 @@ async def get_phrase_audio(text: str, voice_id: str, language: str = "en") -> by
         return None
 
 
+async def prewarm_apology() -> bool:
+    """Generate and cache the apology line (default voice) so it is a disk read at call time."""
+    from business.shop_config import APOLOGY_LINE, get_voice_profile
+
+    profile = get_voice_profile({})      # same default voice the bot uses when there is no shop
+    audio = await get_phrase_audio(APOLOGY_LINE, profile["voice_id"], profile["tts_language"])
+    return audio is not None
+
+
+if __name__ == "__main__":
+    # Run once (and again if you change APOLOGY_LINE or the voice):  python -m business.phrase_cache
+    from dotenv import load_dotenv
+
+    load_dotenv(override=True)
+    ok = asyncio.run(prewarm_apology())
+    print("Apology audio cached in .tts_cache/" if ok else "FAILED - see the log above")
+
+
 def audio_to_frames(audio: bytes) -> list[TTSAudioRawFrame]:
     """Split PCM into short frames so interruptions cut playback quickly."""
     step = int(SAMPLE_RATE * CHUNK_SECS) * 2        # 16-bit mono

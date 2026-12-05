@@ -20,6 +20,7 @@ An AI can misread a price or skip an item, so it never saves without asking you 
 and you should always check the result with the restaurant.
 """
 import argparse
+import asyncio
 import base64
 import csv
 import json
@@ -353,16 +354,16 @@ def preview(items, limit=60):
         print(f"  ... and {len(items) - limit} more (use --export to see all)")
 
 
-def get_restaurant_or_exit(number):
-    from business.orders import get_restaurant
+async def get_restaurant_or_exit(number):
+    from business.orders import get_shop
 
-    rest = get_restaurant(number)
+    rest = await get_shop(number)
     if not rest:
         sys.exit(f"No restaurant with inbound number {number}. Check the number (+1...).")
     return rest
 
 
-def finish(items, args):
+async def finish(items, args):
     if not items:
         sys.exit("No items found.")
     preview(items)
@@ -371,7 +372,7 @@ def finish(items, args):
     if args.dry_run or not args.restaurant:
         print("\nNothing saved." + ("" if args.restaurant else " Add --restaurant +1XXXXXXXXXX to save."))
         return
-    rest = get_restaurant_or_exit(args.restaurant)
+    rest = await get_restaurant_or_exit(args.restaurant)
     if not args.yes:
         if not sys.stdin.isatty():
             sys.exit("Not saving: run in a terminal to confirm, or pass --yes.")
@@ -380,11 +381,26 @@ def finish(items, args):
             return
     from business.orders import save_menu_items
 
-    result = save_menu_items(rest["id"], items, deactivate_missing=args.deactivate_missing)
+    result = await save_menu_items(rest["id"], items, deactivate_missing=args.deactivate_missing)
     print(f"Saved for {rest['name']}: {result}")
 
 
 def main():
+    # psycopg's async mode can't run on Windows' default ProactorEventLoop.
+    if sys.platform == "win32":
+        asyncio.set_event_loop_policy(asyncio.WindowsSelectorEventLoopPolicy())
+    from business.orders import close_pool
+
+    async def run():
+        try:
+            await amain()
+        finally:
+            await close_pool()
+
+    asyncio.run(run())
+
+
+async def amain():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
 
@@ -415,21 +431,22 @@ def main():
 
     args = ap.parse_args()
     if args.cmd == "scan":
-        finish(scan_sources(args), args)
+        await finish(scan_sources(args), args)
     elif args.cmd == "csv":
-        finish(csv_items(args.path), args)
+        await finish(csv_items(args.path), args)
     elif args.cmd == "export":
         from business.orders import get_menu_rows
 
-        rest = get_restaurant_or_exit(args.restaurant)
+        rest = await get_restaurant_or_exit(args.restaurant)
+        rows = await get_menu_rows(rest["id"])
         write_csv(args.out, [{"category": r["category"], "name": r["name"],
                               "description": r["description"], "price_cents": r["price_cents"],
-                              "available": bool(r["available"])} for r in get_menu_rows(rest["id"])])
+                              "available": bool(r["available"])} for r in rows])
     elif args.cmd == "show":
         from business.orders import get_menu_text
 
-        rest = get_restaurant_or_exit(args.restaurant)
-        print(get_menu_text(rest["id"]) or "(no menu items saved)")
+        rest = await get_restaurant_or_exit(args.restaurant)
+        print(await get_menu_text(rest["id"]) or "(no menu items saved)")
 
 
 if __name__ == "__main__":

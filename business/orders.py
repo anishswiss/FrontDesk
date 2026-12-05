@@ -8,19 +8,23 @@ Set DATABASE_URL in .env, e.g. postgresql://user:password@host:5432/dbname
 import asyncio
 import logging
 import os
-from contextlib import closing
+from contextlib import asynccontextmanager
 import httpx
 
 import psycopg
 from dotenv import load_dotenv
 from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
+from psycopg_pool import AsyncConnectionPool
 from twilio.rest import Client as TwilioClient
 
 load_dotenv()
 log = logging.getLogger("orderbot")
 
 DATABASE_URL = os.environ["DATABASE_URL"]
+DB_CONNECT_TIMEOUT = int(os.getenv("DB_CONNECT_TIMEOUT", "10"))   # seconds to open a new DB connection
+DB_ACQUIRE_TIMEOUT = float(os.getenv("DB_ACQUIRE_TIMEOUT", "3"))  # seconds to wait for a free pooled connection
+DB_ACQUIRE_ATTEMPTS = int(os.getenv("DB_ACQUIRE_ATTEMPTS", "3"))  # tries before giving up
 SMS_FROM = os.environ["TWILIO_SMS_FROM"]
 # Accept either naming scheme for the Twilio credentials
 TWILIO_SID = os.getenv("TWILIO_ACCOUNT_SID") or os.environ["TWILIO_SID"]
@@ -85,78 +89,144 @@ SCHEMA = [
     )""",
 ]
 
+def adb():
+    """One-off async connection: `async with await adb() as c:`. Used only by init_db,
+    which runs in its own short-lived event loop (a pool can't be shared across loops)."""
+    return psycopg.AsyncConnection.connect(
+        DATABASE_URL, row_factory=dict_row, connect_timeout=DB_CONNECT_TIMEOUT
+    )
 
-def db():
-    """Open a connection. Rows come back as dicts. Callers must commit() writes."""
-    return psycopg.connect(DATABASE_URL, row_factory=dict_row)
+
+# ---------- connection pool ----------
+# Opened lazily on first use, inside whichever event loop is running (the bot's, the admin
+# script's, or a test's). A pool belongs to one loop, so if the loop changes (e.g. each
+# IsolatedAsyncioTestCase test gets a new one) a fresh pool is created.
+_pool: AsyncConnectionPool | None = None
+_pool_loop: asyncio.AbstractEventLoop | None = None
 
 
-def init_db():
-    with closing(db()) as c:
+async def get_pool() -> AsyncConnectionPool:
+    global _pool, _pool_loop
+    loop = asyncio.get_running_loop()
+    if _pool is None or _pool_loop is not loop:
+        _pool = AsyncConnectionPool(
+            DATABASE_URL,
+            kwargs={"row_factory": dict_row, "connect_timeout": DB_CONNECT_TIMEOUT},
+            min_size=1,
+            max_size=int(os.getenv("DB_POOL_MAX", "5")),
+            timeout=10,                              # max wait for a free connection
+            max_idle=300,                            # close extra idle connections after 5 min
+            check=AsyncConnectionPool.check_connection,  # replace connections the server dropped
+            open=False,
+        )
+        _pool_loop = loop
+    await _pool.open()                               # no-op if already open
+    return _pool
+
+
+async def close_pool() -> None:
+    global _pool
+    if _pool is not None:
+        await _pool.close()
+        _pool = None
+
+
+@asynccontextmanager
+async def conn():
+    """`async with conn() as c:` borrows a pooled connection (dict rows). It commits on a
+    normal exit, rolls back on an exception, and returns the connection to the pool.
+
+    Only *getting* the connection is retried (a few short attempts), which is always safe,
+    even for writes, because nothing has run yet. The caller's block runs exactly once."""
+    pool = await get_pool()
+    for attempt in range(1, DB_ACQUIRE_ATTEMPTS + 1):
+        cm = pool.connection(timeout=DB_ACQUIRE_TIMEOUT)
+        try:
+            c = await cm.__aenter__()
+            break
+        except psycopg.OperationalError as e:       # includes PoolTimeout
+            if attempt == DB_ACQUIRE_ATTEMPTS:
+                log.error("No DB connection after %d attempts: %r", attempt, e)
+                raise
+            log.warning("No DB connection (attempt %d/%d): %r; retrying",
+                        attempt, DB_ACQUIRE_ATTEMPTS, e)
+            await asyncio.sleep(0.5 * attempt)
+    try:
+        yield c
+    except BaseException as e:
+        await cm.__aexit__(type(e), e, e.__traceback__)   # rolls back, returns it to the pool
+        raise
+    else:
+        await cm.__aexit__(None, None, None)              # commits, returns it to the pool
+
+
+async def init_db():
+    async with await adb() as c:
         for stmt in SCHEMA:
-            c.execute(stmt)
+            await c.execute(stmt)
         num = os.getenv("SEED_INBOUND_NUMBER")
         if num:  # seed one test shop from env
-            c.execute(
+            await c.execute(
                 """INSERT INTO shops (name, type, ethnicity, inbound_number, owner_phone, menu)
                    VALUES (%s, 'restaurant', %s, %s, %s, %s) ON CONFLICT (inbound_number) DO NOTHING""",
                 (os.getenv("SEED_NAME", "Test Restaurant"), os.getenv("SEED_ETHNICITY", "indian"),
                  num, os.environ["SEED_OWNER_PHONE"], SAMPLE_MENU),
             )
-        c.commit()
 
 
-init_db()
+# init_db() is no longer run on import (the tables already exist). To create the schema
+# or seed a test shop on a fresh database, run it once by hand:
+#     python -c "import asyncio; from business.orders import init_db; asyncio.run(init_db())"
 
-
-# ---------- reads (blocking: from async code call them with asyncio.to_thread) ----------
-def get_shop(inbound_number: str):
-    with closing(db()) as c:
-        return c.execute(
+# ---------- reads ----------
+async def get_shop(inbound_number: str):
+    async with conn() as c:
+        cursor = await c.execute(
             "SELECT * FROM shops WHERE inbound_number = %s", (inbound_number,)
-        ).fetchone()
+        )
+        return await cursor.fetchone()
 
 
-get_restaurant = get_shop   # old name, kept so existing callers and tests keep working
-
-
-def get_active_prompt(shop_id: int, kind: str = "system"):
+async def get_active_prompt(shop_id: int, kind: str = "system"):
     """The active prompt text for a shop, or None (caller then uses the built-in default)."""
-    with closing(db()) as c:
-        row = c.execute(
+    async with conn() as c:
+        cursor = await c.execute(
             "SELECT content FROM shop_prompts WHERE shop_id = %s AND kind = %s AND active",
             (shop_id, kind),
-        ).fetchone()
+        )
+        row = await cursor.fetchone()
     return row["content"] if row else None
 
 
-def set_active_prompt(shop_id: int, content: str, kind: str = "system") -> int:
+async def set_active_prompt(shop_id: int, content: str, kind: str = "system") -> int:
     """Save a new prompt version and make it the active one (old versions are kept)."""
-    with closing(db()) as c:
-        c.execute(
+    async with conn() as c:
+        await c.execute(
             "UPDATE shop_prompts SET active = FALSE WHERE shop_id = %s AND kind = %s AND active",
             (shop_id, kind),
         )
-        row = c.execute(
+        cursor = await c.execute(
             """INSERT INTO shop_prompts (shop_id, kind, content, active)
                VALUES (%s, %s, %s, TRUE) RETURNING id""",
             (shop_id, kind, content),
-        ).fetchone()
-        c.commit()
+        )
+        row = await cursor.fetchone()
+        await c.commit()
     return row["id"]
 
 
-def get_menu_rows(shop_id: int):
-    with closing(db()) as c:
-        return c.execute(
+async def get_menu_rows(shop_id: int):
+    async with conn() as c:
+        cursor = await c.execute(
             "SELECT * FROM menu_items WHERE shop_id = %s ORDER BY id", (shop_id,)
-        ).fetchall()
+        )
+        return await cursor.fetchall()
 
 
-def get_menu_text(shop_id: int) -> str:
+async def get_menu_text(shop_id: int) -> str:
     """Available items as plain text for the AI prompt ('' if the shop has none)."""
     groups = {}
-    for r in get_menu_rows(shop_id):
+    for r in await get_menu_rows(shop_id):
         if r["available"]:
             groups.setdefault(r["category"] or "Menu", []).append(r)
     lines = []
@@ -172,9 +242,9 @@ def get_menu_text(shop_id: int) -> str:
 
 
 
-def get_shop_with_menu_rows(inbound_number: str):
-    with closing(db()) as c:
-        return c.execute(
+async def get_shop_with_menu_rows(inbound_number: str):
+    async with conn() as c:
+        cursor = await c.execute(
             '''SELECT s.id, s.name, s.type, s.ethnicity, s.menu, s.speech_hints,
                       s.stt_language, s.tts_language, s.tts_voice_id,
                       m.available, m.category, m.name as "menu_item_name",
@@ -182,14 +252,15 @@ def get_shop_with_menu_rows(inbound_number: str):
                FROM shops as s
                INNER JOIN menu_items as m ON s.id = m.shop_id
                WHERE s.inbound_number = %s''', (inbound_number,)
-        ).fetchall()
+        )
+        return await cursor.fetchall()
 
-def get_shop_with_menu_text(inbound_number: str):
-    shop_with_menu_texts = get_shop_with_menu_rows(inbound_number)
+async def get_shop_with_menu_text(inbound_number: str):
+    shop_with_menu_texts = await get_shop_with_menu_rows(inbound_number)
 
     # Cleaned up Python conditional expression
     if not shop_with_menu_texts:
-        return {"id": 0}, ""
+        return None, ""   # no such shop: the bot apologizes and hangs up
 
     # Fixed item access: changed dot notation (.id) to standard dictionary keys
     first_row = shop_with_menu_texts[0]
@@ -221,7 +292,7 @@ get_restaurant_with_menu_text = get_shop_with_menu_text   # old name, kept for c
 
 
 # ---------- menu writes ----------
-def save_menu_items(shop_id: int, items: list, deactivate_missing: bool = False) -> dict:
+async def save_menu_items(shop_id: int, items: list, deactivate_missing: bool = False) -> dict:
     """
     Upsert items: {category, name, description, price_cents, available(optional)}.
     Existing rows keep their 'available' flag unless the item sets it explicitly.
@@ -229,11 +300,11 @@ def save_menu_items(shop_id: int, items: list, deactivate_missing: bool = False)
     """
     added = updated = hidden = 0
     seen = set()
-    with closing(db()) as c:
+    async with conn() as c:
         for it in items:
             key = (it.get("category") or "", it["name"])
             seen.add(key)
-            row = c.execute(
+            cursor = await c.execute(
                 """INSERT INTO menu_items
                    (shop_id, category, name, description, price_cents, available)
                    VALUES (%(rid)s, %(cat)s, %(name)s, %(desc)s, %(price)s,
@@ -247,20 +318,22 @@ def save_menu_items(shop_id: int, items: list, deactivate_missing: bool = False)
                 {"rid": shop_id, "cat": key[0], "name": key[1],
                  "desc": it.get("description") or "", "price": int(it["price_cents"]),
                  "avail": it.get("available")},
-            ).fetchone()
+            )
+            row = await cursor.fetchone()
             if row["inserted"]:
                 added += 1
             else:
                 updated += 1
         if deactivate_missing:
-            for r in c.execute(
-                "SELECT id, category, name FROM menu_items WHERE shop_id = %s AND available",
-                (shop_id,),
-            ).fetchall():
-                if (r["category"], r["name"]) not in seen:
-                    c.execute("UPDATE menu_items SET available = FALSE WHERE id = %s", (r["id"],))
-                    hidden += 1
-        c.commit()
+            cats = [k[0] for k in seen]
+            names = [k[1] for k in seen]
+            cursor = await c.execute(
+                """UPDATE menu_items SET available = FALSE
+                   WHERE shop_id = %s AND available
+                     AND (category, name) NOT IN (SELECT * FROM unnest(%s::text[], %s::text[]))""",
+                (shop_id, cats, names),
+            )
+            hidden = cursor.rowcount
     return {"added": added, "updated": updated, "hidden": hidden}
 
 
@@ -277,14 +350,14 @@ def format_sms(restaurant_name, customer_name, phone, order_type, items, notes):
     return "\n".join(lines)
 
 
-def _insert_order(inbound_number, customer_number, call_id, args):
-    """Blocking part of save_order. Returns (status, restaurant, order_id)."""
-    rest = get_restaurant(inbound_number)
+async def _insert_order(inbound_number, customer_number, call_id, args):
+    """Database part of save_order. Returns (status, restaurant, order_id)."""
+    rest = await get_shop(inbound_number)
     if not rest:
         return "no_restaurant", None, None
     try:
-        with closing(db()) as c:
-            row = c.execute(
+        async with conn() as c:
+            cursor = await c.execute(
                 """INSERT INTO orders
                    (call_id, shop_id, customer_phone, customer_name,
                     order_type, items_json, notes)
@@ -292,17 +365,16 @@ def _insert_order(inbound_number, customer_number, call_id, args):
                 (call_id, rest["id"], customer_number, args.get("customer_name"),
                  args.get("order_type"), Jsonb(args.get("items") or []),
                  args.get("special_instructions")),
-            ).fetchone()
-            c.commit()
+            )
+            row = await cursor.fetchone()
     except psycopg.errors.UniqueViolation:
         return "duplicate", rest, None
     return "ok", rest, row["id"]
 
 
-def _mark_sms_sent(order_id):
-    with closing(db()) as c:
-        c.execute("UPDATE orders SET sms_sent = TRUE WHERE id = %s", (order_id,))
-        c.commit()
+async def _mark_sms_sent(order_id):
+    async with conn() as c:
+        await c.execute("UPDATE orders SET sms_sent = TRUE WHERE id = %s", (order_id,))
 
 # Store your BotFather token in an environment variable or paste it here for testing
 TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "9234771894:AAEU0GQ9BT8bQLB0Hpz7CkFV2xUmMUecDLA")
@@ -343,7 +415,7 @@ async def _notify_owner_background(chat_id: str, sms_text: str, order_id: int) -
     """Runs in the background so the AI voice agent replies immediately."""
     try:
         await send_telegram_message(chat_id, sms_text)
-        await asyncio.to_thread(_mark_sms_sent, order_id)
+        await _mark_sms_sent(order_id)
         log.info("Telegram alert sent for order %s", order_id)
     except httpx.HTTPStatusError as e:
         log.error("Telegram alert failed for order %s", order_id)
@@ -356,9 +428,9 @@ async def _notify_owner_background(chat_id: str, sms_text: str, order_id: int) -
 
 async def save_order(inbound_number: str, customer_number: str, call_id: str, args: dict) -> str:
     """Save the order, then text the owner. Returns a short message for the AI.
-    Database work runs in a thread so it never blocks live call audio."""
-    status, rest, order_id = await asyncio.to_thread(
-        _insert_order, inbound_number, customer_number, call_id, args
+    Database work is async so it never blocks live call audio."""
+    status, rest, order_id = await _insert_order(
+        inbound_number, customer_number, call_id, args
     )
     if status == "no_restaurant":
         log.error("No restaurant for number %s", inbound_number)
@@ -382,7 +454,7 @@ async def save_order(inbound_number: str, customer_number: str, call_id: str, ar
             await asyncio.to_thread(
             twilio.messages.create, from_=SMS_FROM, to=rest["owner_phone"], body=sms
         )
-        await asyncio.to_thread(_mark_sms_sent, order_id)
+            await _mark_sms_sent(order_id)
     except Exception:
         log.exception("SMS failed for order %s", order_id)  # TODO: alert yourself
 

@@ -11,6 +11,11 @@ official example: github.com/pipecat-ai/pipecat-examples (twilio-chatbot/inbound
 """
 import asyncio
 import os
+import sys
+
+# psycopg's async mode can't run on Windows' default ProactorEventLoop.
+if sys.platform == "win32":
+    asyncio.set_event_loop_policy(asyncio.WindowsSelectorEventLoopPolicy())
 
 # Trust the Windows certificate store (antivirus / proxy certificates live there, not in certifi).
 # Must run before any library creates an SSL context.
@@ -51,7 +56,7 @@ from pipecat.transports.websocket.fastapi import (
 from pipecat.workers.runner import WorkerRunner
 
 from business.orders import get_active_prompt, get_shop_with_menu_text, save_order
-from business.shop_config import get_voice_profile
+from business.shop_config import APOLOGY_LINE, get_voice_profile
 from pipecat.transcriptions.language import Language
 from business.phrase_cache import audio_to_frames, get_phrase_audio
 from business.interruption_log import InterruptionLogger
@@ -137,13 +142,21 @@ async def run_bot(transport, restaurant, menu_text, inbound_number, customer_num
         "mysore:2", "andhra karam:2", "paneer:2"
     ]
 
-    menu_keyterms = restaurant.__getitem__("speech_hints")
-    
-    profile = get_voice_profile(restaurant)   # STT/TTS language and voice from the shop's ethnicity
+    # restaurant is None when the shop couldn't be loaded (unknown number or DB down):
+    # then we only play the apology below, using the default voice.
+    shop = restaurant or {}
+    menu_keyterms = shop.get("speech_hints") or []
+
+    profile = get_voice_profile(shop)   # STT/TTS language and voice from the shop's ethnicity
     voice_id = profile["voice_id"]
     tts_language = profile["tts_language"]
-    custom_prompt = await asyncio.to_thread(get_active_prompt, restaurant["id"])
 
+    try:
+        custom_prompt = await get_active_prompt(restaurant["id"]) if restaurant else None
+    except Exception as e:
+        logger.error(f"Error fetching active prompt for {inbound_number}: {e}")
+        custom_prompt = None
+        
     stt = DeepgramSTTService(api_key=os.getenv("DEEPGRAM_API_KEY"),
                               settings=DeepgramSTTService.Settings(
                                  model="nova-3",
@@ -179,7 +192,8 @@ async def run_bot(transport, restaurant, menu_text, inbound_number, customer_num
     llm.register_function("submit_order", submit_order)
 
     messages = [
-        {"role": "system", "content": build_prompt(restaurant, menu_text, custom_prompt)}
+        {"role": "system",
+         "content": build_prompt(restaurant, menu_text, custom_prompt) if restaurant else ""}
     ]
     context = LLMContext(messages, ToolsSchema(standard_tools=[ORDER_TOOL]))
     user_aggregator, assistant_aggregator = LLMContextAggregatorPair(
@@ -220,11 +234,8 @@ async def run_bot(transport, restaurant, menu_text, inbound_number, customer_num
             "The restaurant is busy right now, but I can take your order. "
             "May I have your name, please?"
         )
-    else:  # number NOT in your database
-        greeting = (
-            "Hello. I'm sorry, I can't take orders right now. "
-            "Please try again later. Goodbye."
-        )
+    else:  # number NOT in your database, or the database could not be reached
+        greeting = APOLOGY_LINE
 
     @transport.event_handler("on_client_connected")
     async def on_connected(transport, client):
@@ -269,17 +280,11 @@ async def bot(runner_args: RunnerArguments):
     customer_number = getattr(call_info, "_from", None) or getattr(call_info, "from_", None)
     logger.info(f"Call {call_sid}: to={inbound_number} from={customer_number}")
 
-
-    # Database calls are blocking, so run them in a thread to keep call audio smooth.
-    '''
-    restaurant = await asyncio.to_thread(get_restaurant, inbound_number)
-    menu_text = ""
-    if restaurant is None:
-        logger.error(f"No restaurant configured for {inbound_number}")
-    else:
-        menu_text = await asyncio.to_thread(get_menu_text, restaurant["id"])
-    '''
-    restaurant, menu_text = await asyncio.to_thread(get_shop_with_menu_text, inbound_number)
+    try :
+        restaurant, menu_text = await get_shop_with_menu_text(inbound_number)
+    except Exception as e:
+        logger.error(f"Error fetching shop for {inbound_number}: {e}")
+        restaurant, menu_text = None, None
 
     serializer = TwilioFrameSerializer(
         stream_sid=stream_sid,
@@ -300,6 +305,14 @@ async def bot(runner_args: RunnerArguments):
 
 
 if __name__ == "__main__":
+    if sys.platform == "win32":
+        # uvicorn >= 0.36 hard-codes Proactor on Windows and ignores the policy,
+        # so tell uvicorn.run (called by Pipecat's runner) to use the policy's loop.
+        import uvicorn
+
+        _uvicorn_run = uvicorn.run
+        uvicorn.run = lambda *args, **kwargs: _uvicorn_run(*args, **{**kwargs, "loop": "none"})
+
     from pipecat.runner.run import main
 
     main()
