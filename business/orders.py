@@ -22,6 +22,10 @@ load_dotenv()
 log = logging.getLogger("orderbot")
 
 DATABASE_URL = os.environ["DATABASE_URL"]
+# The tables live in this Postgres schema, not "public". Every query below qualifies its
+# tables with it, because Neon's pooler won't accept a search_path connection option.
+DB_SCHEMA = os.getenv("DB_SCHEMA", "FrontDesk")
+S = f'"{DB_SCHEMA}"'                     # quoted, because the name is mixed-case
 DB_CONNECT_TIMEOUT = int(os.getenv("DB_CONNECT_TIMEOUT", "10"))   # seconds to open a new DB connection
 DB_ACQUIRE_TIMEOUT = float(os.getenv("DB_ACQUIRE_TIMEOUT", "3"))  # seconds to wait for a free pooled connection
 DB_ACQUIRE_ATTEMPTS = int(os.getenv("DB_ACQUIRE_ATTEMPTS", "3"))  # tries before giving up
@@ -41,33 +45,33 @@ Mango Lassi - $4
 """
 
 SCHEMA = [
-    """CREATE TABLE IF NOT EXISTS shops (
+    f'CREATE SCHEMA IF NOT EXISTS {S}',
+    f"""CREATE TABLE IF NOT EXISTS {S}.shops (
         id SERIAL PRIMARY KEY,
         name TEXT NOT NULL,
         type TEXT NOT NULL DEFAULT 'restaurant',   -- restaurant, grocery, salon, ...
         ethnicity TEXT NOT NULL DEFAULT 'indian',  -- picks STT / TTS defaults (shop_config.py)
         inbound_number TEXT UNIQUE NOT NULL,   -- Twilio number calls are forwarded to
-        owner_phone TEXT NOT NULL,             -- where order SMS is sent
         menu TEXT,                             -- old plain-text menu (fallback)
-        speech_hints TEXT[],                   -- Deepgram keyterms (menu words, names)
+        speech_hints TEXT[] NOT NULL DEFAULT '{{}}',  -- Deepgram keyterms (menu words, names)
         stt_language TEXT,                     -- optional overrides of the ethnicity defaults
         tts_language TEXT,
         tts_voice_id TEXT
     )""",
-    """CREATE TABLE IF NOT EXISTS shop_prompts (
+    f"""CREATE TABLE IF NOT EXISTS {S}.shop_prompts (
         id SERIAL PRIMARY KEY,
-        shop_id INTEGER NOT NULL REFERENCES shops(id),
+        shop_id INTEGER NOT NULL REFERENCES {S}.shops(id),
         kind TEXT NOT NULL DEFAULT 'system',   -- 'system' or 'greeting'
         content TEXT NOT NULL,
         active BOOLEAN NOT NULL DEFAULT FALSE, -- one active row per shop + kind
         created_at TIMESTAMPTZ NOT NULL DEFAULT now()
     )""",
-    """CREATE UNIQUE INDEX IF NOT EXISTS one_active_prompt_per_shop_kind
-       ON shop_prompts (shop_id, kind) WHERE active""",
-    """CREATE TABLE IF NOT EXISTS orders (
+    f"""CREATE UNIQUE INDEX IF NOT EXISTS one_active_prompt_per_shop_kind
+       ON {S}.shop_prompts (shop_id, kind) WHERE active""",
+    f"""CREATE TABLE IF NOT EXISTS {S}.orders (
         id SERIAL PRIMARY KEY,
         call_id TEXT UNIQUE,                   -- prevents duplicate orders
-        shop_id INTEGER NOT NULL REFERENCES shops(id),
+        shop_id INTEGER NOT NULL REFERENCES {S}.shops(id),
         customer_phone TEXT,
         customer_name TEXT,
         order_type TEXT,
@@ -76,9 +80,9 @@ SCHEMA = [
         sms_sent BOOLEAN NOT NULL DEFAULT FALSE,
         created_at TIMESTAMPTZ NOT NULL DEFAULT now()
     )""",
-    """CREATE TABLE IF NOT EXISTS menu_items (
+    f"""CREATE TABLE IF NOT EXISTS {S}.catalog_items (
         id SERIAL PRIMARY KEY,
-        shop_id INTEGER NOT NULL REFERENCES shops(id),
+        shop_id INTEGER NOT NULL REFERENCES {S}.shops(id),
         category TEXT NOT NULL DEFAULT '',
         name TEXT NOT NULL,
         description TEXT NOT NULL DEFAULT '',
@@ -86,6 +90,15 @@ SCHEMA = [
         available BOOLEAN NOT NULL DEFAULT TRUE,   -- FALSE = sold out / hidden from the bot
         updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
         UNIQUE (shop_id, category, name)
+    )""",
+    f"""CREATE TABLE IF NOT EXISTS {S}.shop_communications (
+        id SERIAL PRIMARY KEY,
+        shop_id INTEGER NOT NULL REFERENCES {S}.shops(id),
+        channel TEXT NOT NULL,                 -- 'telegram', 'sms', ...
+        address TEXT NOT NULL,                 -- telegram chat id, phone number, email, ...
+        active BOOLEAN NOT NULL DEFAULT TRUE,  -- FALSE = keep the row but don't send
+        created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+        UNIQUE (shop_id, channel, address)
     )""",
 ]
 
@@ -167,11 +180,19 @@ async def init_db():
         num = os.getenv("SEED_INBOUND_NUMBER")
         if num:  # seed one test shop from env
             await c.execute(
-                """INSERT INTO shops (name, type, ethnicity, inbound_number, owner_phone, menu)
-                   VALUES (%s, 'restaurant', %s, %s, %s, %s) ON CONFLICT (inbound_number) DO NOTHING""",
+                f"""INSERT INTO {S}.shops (name, type, ethnicity, inbound_number, menu)
+                   VALUES (%s, 'restaurant', %s, %s, %s) ON CONFLICT (inbound_number) DO NOTHING""",
                 (os.getenv("SEED_NAME", "Test Restaurant"), os.getenv("SEED_ETHNICITY", "indian"),
-                 num, os.environ["SEED_OWNER_PHONE"], SAMPLE_MENU),
+                 num, SAMPLE_MENU),
             )
+            owner = os.getenv("SEED_OWNER_PHONE")
+            if owner:  # SMS contact for the seeded shop
+                await c.execute(
+                    f"""INSERT INTO {S}.shop_communications (shop_id, channel, address)
+                       SELECT id, 'sms', %s FROM {S}.shops WHERE inbound_number = %s
+                       ON CONFLICT (shop_id, channel, address) DO NOTHING""",
+                    (owner, num),
+                )
 
 
 # init_db() is no longer run on import (the tables already exist). To create the schema
@@ -182,16 +203,27 @@ async def init_db():
 async def get_shop(inbound_number: str):
     async with conn() as c:
         cursor = await c.execute(
-            "SELECT * FROM shops WHERE inbound_number = %s", (inbound_number,)
+            f"SELECT * FROM {S}.shops WHERE inbound_number = %s", (inbound_number,)
         )
         return await cursor.fetchone()
+
+
+async def get_communications(shop_id: int):
+    """The active ways to reach a shop's owner: rows with `channel` and `address`."""
+    async with conn() as c:
+        cursor = await c.execute(
+            f"SELECT channel, address FROM {S}.shop_communications "
+            "WHERE shop_id = %s AND active ORDER BY id",
+            (shop_id,),
+        )
+        return await cursor.fetchall()
 
 
 async def get_active_prompt(shop_id: int, kind: str = "system"):
     """The active prompt text for a shop, or None (caller then uses the built-in default)."""
     async with conn() as c:
         cursor = await c.execute(
-            "SELECT content FROM shop_prompts WHERE shop_id = %s AND kind = %s AND active",
+            f"SELECT content FROM {S}.shop_prompts WHERE shop_id = %s AND kind = %s AND active",
             (shop_id, kind),
         )
         row = await cursor.fetchone()
@@ -202,11 +234,11 @@ async def set_active_prompt(shop_id: int, content: str, kind: str = "system") ->
     """Save a new prompt version and make it the active one (old versions are kept)."""
     async with conn() as c:
         await c.execute(
-            "UPDATE shop_prompts SET active = FALSE WHERE shop_id = %s AND kind = %s AND active",
+            f"UPDATE {S}.shop_prompts SET active = FALSE WHERE shop_id = %s AND kind = %s AND active",
             (shop_id, kind),
         )
         cursor = await c.execute(
-            """INSERT INTO shop_prompts (shop_id, kind, content, active)
+            f"""INSERT INTO {S}.shop_prompts (shop_id, kind, content, active)
                VALUES (%s, %s, %s, TRUE) RETURNING id""",
             (shop_id, kind, content),
         )
@@ -218,7 +250,7 @@ async def set_active_prompt(shop_id: int, content: str, kind: str = "system") ->
 async def get_menu_rows(shop_id: int):
     async with conn() as c:
         cursor = await c.execute(
-            "SELECT * FROM menu_items WHERE shop_id = %s ORDER BY id", (shop_id,)
+            f"SELECT * FROM {S}.catalog_items WHERE shop_id = %s ORDER BY id", (shop_id,)
         )
         return await cursor.fetchall()
 
@@ -245,12 +277,12 @@ async def get_menu_text(shop_id: int) -> str:
 async def get_shop_with_menu_rows(inbound_number: str):
     async with conn() as c:
         cursor = await c.execute(
-            '''SELECT s.id, s.name, s.type, s.ethnicity, s.menu, s.speech_hints,
+            f'''SELECT s.id, s.name, s.type, s.ethnicity, s.menu, s.speech_hints,
                       s.stt_language, s.tts_language, s.tts_voice_id,
                       m.available, m.category, m.name as "menu_item_name",
                       m.price_cents, m.description
-               FROM shops as s
-               INNER JOIN menu_items as m ON s.id = m.shop_id
+               FROM {S}.shops as s
+               INNER JOIN {S}.catalog_items as m ON s.id = m.shop_id
                WHERE s.inbound_number = %s''', (inbound_number,)
         )
         return await cursor.fetchall()
@@ -305,14 +337,14 @@ async def save_menu_items(shop_id: int, items: list, deactivate_missing: bool = 
             key = (it.get("category") or "", it["name"])
             seen.add(key)
             cursor = await c.execute(
-                """INSERT INTO menu_items
+                f"""INSERT INTO {S}.catalog_items
                    (shop_id, category, name, description, price_cents, available)
                    VALUES (%(rid)s, %(cat)s, %(name)s, %(desc)s, %(price)s,
                            COALESCE(%(avail)s::boolean, TRUE))
                    ON CONFLICT (shop_id, category, name) DO UPDATE SET
                      description = EXCLUDED.description,
                      price_cents = EXCLUDED.price_cents,
-                     available   = COALESCE(%(avail)s::boolean, menu_items.available),
+                     available   = COALESCE(%(avail)s::boolean, catalog_items.available),
                      updated_at  = now()
                    RETURNING (xmax = 0) AS inserted""",
                 {"rid": shop_id, "cat": key[0], "name": key[1],
@@ -328,7 +360,7 @@ async def save_menu_items(shop_id: int, items: list, deactivate_missing: bool = 
             cats = [k[0] for k in seen]
             names = [k[1] for k in seen]
             cursor = await c.execute(
-                """UPDATE menu_items SET available = FALSE
+                f"""UPDATE {S}.catalog_items SET available = FALSE
                    WHERE shop_id = %s AND available
                      AND (category, name) NOT IN (SELECT * FROM unnest(%s::text[], %s::text[]))""",
                 (shop_id, cats, names),
@@ -358,7 +390,7 @@ async def _insert_order(inbound_number, customer_number, call_id, args):
     try:
         async with conn() as c:
             cursor = await c.execute(
-                """INSERT INTO orders
+                f"""INSERT INTO {S}.orders
                    (call_id, shop_id, customer_phone, customer_name,
                     order_type, items_json, notes)
                    VALUES (%s, %s, %s, %s, %s, %s, %s) RETURNING id""",
@@ -374,10 +406,10 @@ async def _insert_order(inbound_number, customer_number, call_id, args):
 
 async def _mark_sms_sent(order_id):
     async with conn() as c:
-        await c.execute("UPDATE orders SET sms_sent = TRUE WHERE id = %s", (order_id,))
+        await c.execute(f"UPDATE {S}.orders SET sms_sent = TRUE WHERE id = %s", (order_id,))
 
 # Store your BotFather token in an environment variable or paste it here for testing
-TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "9234771894:AAEU0GQ9BT8bQLB0Hpz7CkFV2xUmMUecDLA")
+TELEGRAM_BOT_TOKEN = os.environ["TELEGRAM_BOT_TOKEN"]
 
 # Keeps background tasks alive even if the caller hangs up right away
 BACKGROUND_TASKS = set()
@@ -410,21 +442,34 @@ async def send_telegram_message(chat_id: str, message_text: str) -> None:
                         attempt, attempts, e)
             await asyncio.sleep(1.5 * attempt)
 
+async def send_sms_message(to: str, body: str) -> None:
+    """Sends an order alert by SMS via Twilio (blocking client, so run in a thread)."""
+    await asyncio.to_thread(twilio.messages.create, from_=SMS_FROM, to=to, body=body)
 
-async def _notify_owner_background(chat_id: str, sms_text: str, order_id: int) -> None:
+
+_ORDER_COMMUNICATION_HANDLERS = {
+    "telegram": send_telegram_message,
+    "sms": send_sms_message,
+}
+
+async def _notify_owner_background(channel: str, address: str, sms_text: str, order_id: int) -> None:
     """Runs in the background so the AI voice agent replies immediately."""
+    handler = _ORDER_COMMUNICATION_HANDLERS.get(channel)
+    if handler is None:
+        log.warning("No handler for channel %r (order %s)", channel, order_id)
+        return
     try:
-        await send_telegram_message(chat_id, sms_text)
+        await handler(address, sms_text)
         await _mark_sms_sent(order_id)
-        log.info("Telegram alert sent for order %s", order_id)
+        log.info("%s alert sent for order %s", channel, order_id)
     except httpx.HTTPStatusError as e:
-        log.error("Telegram alert failed for order %s", order_id)
-        log.error(f"HTTP Error {e.response.status_code}: {e.response.text}")
+        log.error("%s alert failed for order %s: HTTP %s: %s",
+                  channel, order_id, e.response.status_code, e.response.text)
     except httpx.RequestError as e:
         # Timeouts/connection errors often have an empty str(e), so log the type too.
-        log.error("Telegram alert network error for order %s: %r", order_id, e)
+        log.error("%s alert network error for order %s: %r", channel, order_id, e)
     except Exception:
-        log.exception("Telegram alert failed for order %s", order_id)
+        log.exception("%s alert failed for order %s", channel, order_id)
 
 async def save_order(inbound_number: str, customer_number: str, call_id: str, args: dict) -> str:
     """Save the order, then text the owner. Returns a short message for the AI.
@@ -443,19 +488,20 @@ async def save_order(inbound_number: str, customer_number: str, call_id: str, ar
                      args.get("order_type"), args.get("items") or [],
                      args.get("special_instructions"))
     try:
-       
-        owner_chat_id = 8363660656
 
-        if owner_chat_id:
-            task = asyncio.create_task(_notify_owner_background(owner_chat_id, sms, order_id))
-            BACKGROUND_TASKS.add(task)
-            task.add_done_callback(BACKGROUND_TASKS.discard)
+        communications = await get_communications(rest["id"])
+        targets = [c for c in communications if c["channel"] in _ORDER_COMMUNICATION_HANDLERS]
+
+        if targets:
+            for comm in targets:
+                task = asyncio.create_task(
+                    _notify_owner_background(comm["channel"], comm["address"], sms, order_id))
+                BACKGROUND_TASKS.add(task)
+                task.add_done_callback(BACKGROUND_TASKS.discard)
         else:
-            await asyncio.to_thread(
-            twilio.messages.create, from_=SMS_FROM, to=rest["owner_phone"], body=sms
-        )
-            await _mark_sms_sent(order_id)
+            log.warning("No usable communication channel for shop %s (order %s)",
+                        rest["id"], order_id)
     except Exception:
-        log.exception("SMS failed for order %s", order_id)  # TODO: alert yourself
+        log.exception("Owner notification failed for order %s", order_id)  # TODO: alert yourself
 
     return "Order saved. Tell the customer the restaurant has received it."

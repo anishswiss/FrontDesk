@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-import_menu.py - load a restaurant's menu into the bot's `menu_items` table.
+import_menu.py - load a restaurant's menu into the bot's `catalog_items` table.
 
   scan     Read a menu from ANY mix of: web page URL, PDF (file or URL), photo/screenshot
            (jpg/png/webp), or a text file. An AI model reads it and returns the items.

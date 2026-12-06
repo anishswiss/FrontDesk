@@ -17,7 +17,7 @@ ALTER TABLE shops ADD COLUMN IF NOT EXISTS tts_language TEXT;
 ALTER TABLE shops ADD COLUMN IF NOT EXISTS tts_voice_id TEXT;
 
 ALTER TABLE orders     RENAME COLUMN restaurant_id TO shop_id;
-ALTER TABLE menu_items RENAME COLUMN restaurant_id TO shop_id;
+ALTER TABLE catalog_items RENAME COLUMN restaurant_id TO shop_id;
 
 -- prompts live in their own table; history is kept, one active row per shop + kind
 CREATE TABLE IF NOT EXISTS shop_prompts (
