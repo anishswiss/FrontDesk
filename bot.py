@@ -60,10 +60,24 @@ from business.shop_config import APOLOGY_LINE, get_voice_profile
 from pipecat.transcriptions.language import Language
 from business.phrase_cache import audio_to_frames, get_phrase_audio
 from business.interruption_log import InterruptionLogger
+from business.call_log import CallTracker, save_call
+from business.idle_policy import HANG_UP_SILENT, REPROMPT, IdlePolicy
+from business.telemetry import call_span, setup_telemetry
 
 CLOSING_LINE = "Your order has been received by the restaurant. Thank you, goodbye."
+# A call that runs this long is stuck or abusive (a normal order takes a few minutes):
+# say goodbye and hang up so it stops costing STT, TTS and LLM time. 0 turns the limit off.
+MAX_CALL_SECS = int(os.getenv("MAX_CALL_SECS", "600"))
+# Silence: after this many seconds with no word from the caller the bot asks if they are still
+# there; the same silence again and it says goodbye and hangs up. 0 turns it off.
+USER_IDLE_SECS = float(os.getenv("USER_IDLE_SECS", "10"))
+IDLE_PROMPT_LINE = "Are you still there?"
+IDLE_GOODBYE_LINE = "Sorry, I can't hear you. Goodbye."
+TIME_LIMIT_LINE = ("I'm sorry, we have reached the time limit for this call. "
+                   "Please call back if you need anything else. Goodbye.")
 
 load_dotenv(override=True)
+TRACING_ENABLED = setup_telemetry()   # Azure App Insights / console, or off (see business/telemetry.py)
 
 twilio_client = TwilioClient(
     os.getenv("TWILIO_ACCOUNT_SID") or os.environ["TWILIO_SID"],
@@ -135,7 +149,8 @@ If asked something you do not know (hours, address, allergies), say the restaura
 will follow up. Keep every reply to one or two short sentences."""
 
 
-async def run_bot(transport, restaurant, menu_text, catalog_names, inbound_number, customer_number, call_sid):
+async def run_bot(transport, restaurant, menu_text, catalog_names, inbound_number, customer_number, call_sid,
+                  tracker):
 
     # restaurant is None when the shop couldn't be loaded (unknown number or DB down):
     # then we only play the apology below, using the default voice.
@@ -172,7 +187,9 @@ async def run_bot(transport, restaurant, menu_text, catalog_names, inbound_numbe
 
     async def submit_order(params: FunctionCallParams):
         logger.info(f"Call {call_sid}: submitting order")
+        tracker.stage("confirming")
         result = await save_order(inbound_number, customer_number, call_sid, params.arguments, catalog_names, restaurant)
+        tracker.record_submit(result)
         closing = await get_phrase_audio(CLOSING_LINE, voice_id, tts_language) if result.startswith("Order saved") else None
         if closing:
             # Play the pre-recorded closing line instead of paying for TTS, and skip the LLM turn.
@@ -195,12 +212,32 @@ async def run_bot(transport, restaurant, menu_text, catalog_names, inbound_numbe
         context,
         user_params=LLMUserAggregatorParams(
                     vad_analyzer=SileroVADAnalyzer(),
+                    user_idle_timeout=USER_IDLE_SECS,
                     user_turn_strategies=UserTurnStrategies(stop=[
                         TurnAnalyzerUserTurnStopStrategy(
                             turn_analyzer=LocalSmartTurnAnalyzerV3(params=SmartTurnParams(stop_secs=TURN_STOP_SECS)))
                     ]),
         ),
     )
+
+    @user_aggregator.event_handler("on_user_turn_started")
+    async def on_user_turn_started(aggregator, strategy):
+        tracker.caller_started_speaking()
+        idle.caller_spoke()
+
+    @user_aggregator.event_handler("on_user_turn_idle")
+    async def on_user_turn_idle(aggregator):
+        action = idle.on_idle(order_saved=tracker.outcome == "ordered")
+        if action == REPROMPT:
+            tracker.idle_reprompt()
+            await say(IDLE_PROMPT_LINE, hang_up=False)
+        elif action == HANG_UP_SILENT:      # order saved and the closing line said goodbye
+            tracker.idle_hangup()
+            await task.queue_frames([EndFrame()])
+        else:
+            logger.info(f"Call {call_sid}: caller silent, hanging up")
+            tracker.idle_hangup()
+            await say(IDLE_GOODBYE_LINE, hang_up=True)
 
     pipeline = Pipeline([
         transport.input(),
@@ -220,6 +257,9 @@ async def run_bot(transport, restaurant, menu_text, catalog_names, inbound_numbe
             audio_out_sample_rate=8000,
             enable_metrics=True,
         ),
+        enable_tracing=TRACING_ENABLED,
+        conversation_id=call_sid,           # lets you search traces by Twilio call id
+        additional_span_attributes={"shop.id": shop.get("id"), "call.inbound_number": inbound_number},
     )
 
     if restaurant: # number found in your database
@@ -232,9 +272,31 @@ async def run_bot(transport, restaurant, menu_text, catalog_names, inbound_numbe
     else:  # number NOT in your database, or the database could not be reached
         greeting = APOLOGY_LINE
 
+    idle = IdlePolicy()
+
+    async def say(text, hang_up):
+        """Speak a fixed line (cached audio if possible), optionally ending the call after it."""
+        audio = await get_phrase_audio(text, voice_id, tts_language)
+        frames = audio_to_frames(audio) if audio else [TTSSpeakFrame(text)]
+        context.add_message({"role": "assistant", "content": text})
+        await task.queue_frames(frames + ([EndFrame()] if hang_up else []))
+
+    limit_timer = None
+
+    async def end_call_at_time_limit():
+        await asyncio.sleep(MAX_CALL_SECS)
+        logger.warning(f"Call {call_sid}: time limit of {MAX_CALL_SECS}s reached, ending the call")
+        tracker.timed_out()
+        audio = await get_phrase_audio(TIME_LIMIT_LINE, voice_id, tts_language)
+        frames = audio_to_frames(audio) if audio else [TTSSpeakFrame(TIME_LIMIT_LINE)]
+        await task.queue_frames(frames + [EndFrame()])    # EndFrame lets the goodbye finish first
+
     @transport.event_handler("on_client_connected")
     async def on_connected(transport, client):
-
+        nonlocal limit_timer
+        tracker.stage("greeting")
+        if MAX_CALL_SECS > 0 and restaurant:
+            limit_timer = asyncio.create_task(end_call_at_time_limit())
         cached = await get_phrase_audio(greeting, voice_id, tts_language)
         if restaurant:
             if cached:
@@ -253,7 +315,11 @@ async def run_bot(transport, restaurant, menu_text, catalog_names, inbound_numbe
     async def on_disconnected(transport, client):
         await task.cancel()
 
-    await WorkerRunner(handle_sigint=False).run(task)
+    try:
+        await WorkerRunner(handle_sigint=False).run(task)
+    finally:
+        if limit_timer:
+            limit_timer.cancel()
 
 
 async def bot(runner_args: RunnerArguments):
@@ -266,34 +332,47 @@ async def bot(runner_args: RunnerArguments):
     call_sid = call_data["call_id"]
     stream_sid = call_data["stream_id"]
 
-    # Twilio's stream start message has no To/From, so ask Twilio's REST API.
-    call_info = await asyncio.to_thread(lambda: twilio_client.calls(call_sid).fetch())
-    inbound_number = call_info.to          # the number the call was forwarded to
-    customer_number = getattr(call_info, "_from", None) or getattr(call_info, "from_", None)
-    logger.info(f"Call {call_sid}: to={inbound_number} from={customer_number}")
+    tracker = CallTracker(call_sid)
+    try:
+        with call_span("call", {"call.sid": call_sid}):
+            # Twilio's stream start message has no To/From, so ask Twilio's REST API.
+            call_info = await asyncio.to_thread(lambda: twilio_client.calls(call_sid).fetch())
+            inbound_number = call_info.to          # the number the call was forwarded to
+            customer_number = getattr(call_info, "_from", None) or getattr(call_info, "from_", None)
+            tracker.inbound_number, tracker.customer_phone = inbound_number, customer_number
+            logger.info(f"Call {call_sid}: to={inbound_number} from={customer_number}")
 
-    try :
-        restaurant, menu_text, catalog_names = await get_shop_with_menu_text(inbound_number)
+            try :
+                restaurant, menu_text, catalog_names = await get_shop_with_menu_text(inbound_number)
+            except Exception as e:
+                logger.error(f"Error fetching shop for {inbound_number}: {e}")
+                tracker.error = f"shop lookup failed: {e!r}"[:500]
+                restaurant, menu_text, catalog_names = None, None, set()
+
+            serializer = TwilioFrameSerializer(
+                stream_sid=stream_sid,
+                call_sid=call_sid,
+                account_sid=twilio_client.username,
+                auth_token=twilio_client.password,
+            )
+            transport = FastAPIWebsocketTransport(
+                websocket=runner_args.websocket,
+                params=FastAPIWebsocketParams(
+                    audio_in_enabled=True,
+                    audio_out_enabled=True,
+                    add_wav_header=False,
+                    serializer=serializer,
+                ),
+            )
+            tracker.shop_id = restaurant["id"] if restaurant else None
+            tracker.unknown_number = restaurant is None and tracker.error is None
+            await run_bot(transport, restaurant, menu_text, catalog_names, inbound_number, customer_number, call_sid,
+                          tracker)
     except Exception as e:
-        logger.error(f"Error fetching shop for {inbound_number}: {e}")
-        restaurant, menu_text, catalog_names = None, None, set()
-
-    serializer = TwilioFrameSerializer(
-        stream_sid=stream_sid,
-        call_sid=call_sid,
-        account_sid=twilio_client.username,
-        auth_token=twilio_client.password,
-    )
-    transport = FastAPIWebsocketTransport(
-        websocket=runner_args.websocket,
-        params=FastAPIWebsocketParams(
-            audio_in_enabled=True,
-            audio_out_enabled=True,
-            add_wav_header=False,
-            serializer=serializer,
-        ),
-    )
-    await run_bot(transport, restaurant, menu_text, catalog_names, inbound_number, customer_number, call_sid)
+        tracker.fail(e)
+        raise
+    finally:
+        await save_call(tracker)   # never raises; a failed log write must not affect the call
 
 
 if __name__ == "__main__":

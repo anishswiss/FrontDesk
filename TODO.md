@@ -34,9 +34,6 @@ Tick a box (`[x]`) when done.
 
 ## Operations
 
-- [ ] **Call log.** Record each call's outcome (ordered / refused / hung up / error) and
-      duration, so you can see how often the menu check refuses orders and what a call costs.
-- [ ] **Maximum call length.** Cap cost for stuck or abusive calls with a polite goodbye.
 - [ ] **Repeat-caller duplicates.** A hang-up and call-back creates a second order and a second
       alert (the `call_id` check only covers one call). Only add a window check on phone number
       plus identical items if it actually happens.

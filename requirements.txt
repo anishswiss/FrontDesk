@@ -13,3 +13,8 @@ truststore
 
 # Add this to resolve the frontend routes error
 pipecat-ai-prebuilt
+
+# Tracing (business/telemetry.py). Off unless APPLICATIONINSIGHTS_CONNECTION_STRING or OTEL_CONSOLE=1.
+opentelemetry-api==1.45.2
+opentelemetry-sdk==1.45.2
+azure-monitor-opentelemetry-exporter   # Azure Application Insights; pin the version you install
