@@ -70,8 +70,8 @@ twilio_client = TwilioClient(
     os.getenv("TWILIO_AUTH_TOKEN") or os.environ["TWILIO_TOKEN"],
 )
 
-GLOBAL_VAD_ANALYZER = SileroVADAnalyzer()
-GLOBAL_TURN_ANALYZER = LocalSmartTurnAnalyzerV3(params=SmartTurnParams(stop_secs=0.8))
+# Analyzers keep per-call audio state, so each call creates its own (see run_bot).
+TURN_STOP_SECS = 0.8
 
 
 # What the AI is allowed to submit once the customer confirms the order.
@@ -88,7 +88,7 @@ ORDER_TOOL = FunctionSchema(
                 "type": "object",
                 "properties": {
                     "name": {"type": "string"},
-                    "quantity": {"type": "integer"},
+                    "quantity": {"type": "number"},
                     "notes": {"type": "string"},
                 },
                 "required": ["name", "quantity"],
@@ -135,12 +135,7 @@ If asked something you do not know (hours, address, allergies), say the restaura
 will follow up. Keep every reply to one or two short sentences."""
 
 
-async def run_bot(transport, restaurant, menu_text, inbound_number, customer_number, call_sid):
-
-    menu_keyterms = [
-        "dosa:3", "masala:3", "podi:3", "uthappam:3", 
-        "mysore:2", "andhra karam:2", "paneer:2"
-    ]
+async def run_bot(transport, restaurant, menu_text, catalog_names, inbound_number, customer_number, call_sid):
 
     # restaurant is None when the shop couldn't be loaded (unknown number or DB down):
     # then we only play the apology below, using the default voice.
@@ -176,8 +171,8 @@ async def run_bot(transport, restaurant, menu_text, inbound_number, customer_num
     )
 
     async def submit_order(params: FunctionCallParams):
-        print("Submitting order...")
-        result = await save_order(inbound_number, customer_number, call_sid, params.arguments)
+        logger.info(f"Call {call_sid}: submitting order")
+        result = await save_order(inbound_number, customer_number, call_sid, params.arguments, catalog_names, restaurant)
         closing = await get_phrase_audio(CLOSING_LINE, voice_id, tts_language) if result.startswith("Order saved") else None
         if closing:
             # Play the pre-recorded closing line instead of paying for TTS, and skip the LLM turn.
@@ -199,10 +194,10 @@ async def run_bot(transport, restaurant, menu_text, inbound_number, customer_num
     user_aggregator, assistant_aggregator = LLMContextAggregatorPair(
         context,
         user_params=LLMUserAggregatorParams(
-                    vad_analyzer=GLOBAL_VAD_ANALYZER,
+                    vad_analyzer=SileroVADAnalyzer(),
                     user_turn_strategies=UserTurnStrategies(stop=[
                         TurnAnalyzerUserTurnStopStrategy(
-                            turn_analyzer=GLOBAL_TURN_ANALYZER)
+                            turn_analyzer=LocalSmartTurnAnalyzerV3(params=SmartTurnParams(stop_secs=TURN_STOP_SECS)))
                     ]),
         ),
     )
@@ -262,8 +257,6 @@ async def run_bot(transport, restaurant, menu_text, inbound_number, customer_num
 
 
 async def bot(runner_args: RunnerArguments):
-    print("Reached bot")
-
     """Entry point called by Pipecat's runner for each incoming call."""
     transport_type, call_data = await parse_telephony_websocket(runner_args.websocket)
     if transport_type != "twilio":
@@ -276,15 +269,14 @@ async def bot(runner_args: RunnerArguments):
     # Twilio's stream start message has no To/From, so ask Twilio's REST API.
     call_info = await asyncio.to_thread(lambda: twilio_client.calls(call_sid).fetch())
     inbound_number = call_info.to          # the number the call was forwarded to
-    print('f inbound_number {inbound_number}')
     customer_number = getattr(call_info, "_from", None) or getattr(call_info, "from_", None)
     logger.info(f"Call {call_sid}: to={inbound_number} from={customer_number}")
 
     try :
-        restaurant, menu_text = await get_shop_with_menu_text(inbound_number)
+        restaurant, menu_text, catalog_names = await get_shop_with_menu_text(inbound_number)
     except Exception as e:
         logger.error(f"Error fetching shop for {inbound_number}: {e}")
-        restaurant, menu_text = None, None
+        restaurant, menu_text, catalog_names = None, None, set()
 
     serializer = TwilioFrameSerializer(
         stream_sid=stream_sid,
@@ -301,7 +293,7 @@ async def bot(runner_args: RunnerArguments):
             serializer=serializer,
         ),
     )
-    await run_bot(transport, restaurant, menu_text, inbound_number, customer_number, call_sid)
+    await run_bot(transport, restaurant, menu_text, catalog_names, inbound_number, customer_number, call_sid)
 
 
 if __name__ == "__main__":

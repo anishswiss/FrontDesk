@@ -24,6 +24,7 @@ from twilio.rest import Client as TwilioClient
 
 load_dotenv()
 logging.basicConfig(level=logging.INFO)
+logging.getLogger("httpx").setLevel(logging.WARNING)
 log = logging.getLogger("orderbot")
 
 SMS_FROM = os.environ["TWILIO_SMS_FROM"]

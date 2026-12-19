@@ -6,8 +6,10 @@ menu items and owner SMS live here too.
 Set DATABASE_URL in .env, e.g. postgresql://user:password@host:5432/dbname
 """
 import asyncio
+import difflib
 import logging
 import os
+import traceback
 from contextlib import asynccontextmanager
 import httpx
 
@@ -208,7 +210,7 @@ async def get_shop(inbound_number: str):
         return await cursor.fetchone()
 
 
-async def get_communications(shop_id: int):
+async def get_shop_communications(shop_id: int):
     """The active ways to reach a shop's owner: rows with `channel` and `address`."""
     async with conn() as c:
         cursor = await c.execute(
@@ -255,23 +257,32 @@ async def get_menu_rows(shop_id: int):
         return await cursor.fetchall()
 
 
-async def get_menu_text(shop_id: int) -> str:
-    """Available items as plain text for the AI prompt ('' if the shop has none)."""
+def _format_menu(rows, name_key: str = "name"):
+    """Available rows -> (menu text for the AI prompt, set of normalized item names).
+    name_key is the column holding the item name ('name', or 'menu_item_name' in the
+    shop+menu join)."""
     groups = {}
-    for r in await get_menu_rows(shop_id):
+    for r in rows:
         if r["available"]:
             groups.setdefault(r["category"] or "Menu", []).append(r)
     lines = []
-    for cat, rows in groups.items():
+    names = set()
+    for cat, group in groups.items():
         lines.append(f"{cat}:")
-        for r in rows:
-            line = f"- {r['name']} - ${r['price_cents'] / 100:.2f}"
+        for r in group:
+            names.add(normalize_name(r[name_key]))
+            line = f"- {r[name_key]} - ${r['price_cents'] / 100:.2f}"
             if r["description"]:
                 line += f" ({r['description'][:100]})"
             lines.append(line)
         lines.append("")
-    return "\n".join(lines).strip()
+    return "\n".join(lines).strip(), names
 
+
+async def get_menu_text(shop_id: int) -> str:
+    """Available items as plain text for the AI prompt ('' if the shop has none)."""
+    text, _ = _format_menu(await get_menu_rows(shop_id))
+    return text
 
 
 async def get_shop_with_menu_rows(inbound_number: str):
@@ -292,7 +303,7 @@ async def get_shop_with_menu_text(inbound_number: str):
 
     # Cleaned up Python conditional expression
     if not shop_with_menu_texts:
-        return None, ""   # no such shop: the bot apologizes and hangs up
+        return None, "", set()   # no such shop: the bot apologizes and hangs up
 
     # Fixed item access: changed dot notation (.id) to standard dictionary keys
     first_row = shop_with_menu_texts[0]
@@ -302,22 +313,8 @@ async def get_shop_with_menu_text(inbound_number: str):
                   "stt_language", "tts_language", "tts_voice_id")
     }
 
-    groups = {}
-    for r in shop_with_menu_texts:
-        if r["available"]:
-            groups.setdefault(r["category"] or "Menu", []).append(r)
-            
-    lines = []
-    for cat, rows in groups.items():
-        lines.append(f"{cat}:")
-        for r in rows:
-            line = f"- {r['menu_item_name']} - ${r['price_cents'] / 100:.2f}"
-            if r["description"]:
-                line += f" ({r['description'][:100]})"
-            lines.append(line)
-        lines.append("")
-        
-    return restaurant, "\n".join(lines).strip()
+    menu_text, catalog_names = _format_menu(shop_with_menu_texts, "menu_item_name")
+    return restaurant, menu_text, catalog_names
 
 
 get_restaurant_with_menu_text = get_shop_with_menu_text   # old name, kept for compatibility
@@ -370,21 +367,65 @@ async def save_menu_items(shop_id: int, items: list, deactivate_missing: bool = 
 
 
 # ---------- orders ----------
-def format_sms(restaurant_name, customer_name, phone, order_type, items, notes):
+def normalize_name(name) -> str:
+    """Lowercase, trim and collapse spaces so 'Chicken  Biryani ' matches 'chicken biryani'."""
+    return " ".join(str(name or "").lower().split())
+
+
+def is_on_menu(name, catalog_names, cutoff: float = 0.85) -> bool:
+    """True if the item name matches a menu item, allowing small spelling differences."""
+    n = normalize_name(name)
+    return n in catalog_names or bool(difflib.get_close_matches(n, catalog_names, n=1, cutoff=cutoff))
+
+
+def find_unmatched_items(items, catalog_names) -> list:
+    """Names of submitted items that don't match the menu ([] if there is no menu to check)."""
+    if not catalog_names:
+        return []
+    return [it.get("name", "?") for it in items if not is_on_menu(it.get("name"), catalog_names)]
+
+
+def _quantity(value):
+    """The quantity as a number > 0 (fractions allowed, e.g. 0.5), or None if unusable."""
+    if isinstance(value, bool):
+        return None
+    try:
+        q = float(value)
+    except (TypeError, ValueError):
+        return None
+    return q if q > 0 and q != float("inf") else None   # also rejects NaN (NaN > 0 is False)
+
+
+def find_bad_quantities(items) -> list:
+    """Names of items whose quantity is missing, not a number, or not above 0."""
+    return [it.get("name", "?") for it in items if _quantity(it.get("quantity")) is None]
+
+
+def _show_quantity(value) -> str:
+    """'2' for 2 or 2.0, '1.5' for 1.5."""
+    q = _quantity(value)
+    return str(value) if q is None else f"{q:g}"
+
+
+def format_sms(restaurant_name, customer_name, phone, order_type, items, notes, unmatched=()):
     lines = [f"New order for {restaurant_name}"]
     lines.append(f"Customer: {customer_name or 'Unknown'} ({phone or 'no number'})")
     lines.append(f"Type: {order_type or 'not specified'}")
+    if unmatched:
+        lines.append("CHECK: some items did not match your menu (marked below).")
     for it in items:
         extra = f" ({it['notes']})" if it.get("notes") else ""
-        lines.append(f"- {it.get('quantity', 1)} x {it.get('name', '?')}{extra}")
+        flag = " [NOT ON YOUR MENU]" if it.get("name", "?") in unmatched else ""
+        lines.append(f"- {_show_quantity(it.get('quantity', 1))} x {it.get('name', '?')}{extra}{flag}")
     if notes:
         lines.append(f"Notes: {notes}")
     return "\n".join(lines)
 
 
-async def _insert_order(inbound_number, customer_number, call_id, args):
-    """Database part of save_order. Returns (status, restaurant, order_id)."""
-    rest = await get_shop(inbound_number)
+async def _insert_order(inbound_number, customer_number, call_id, args, shop=None):
+    """Database part of save_order. Returns (status, restaurant, order_id).
+    `shop` is the shop row already loaded at call start; it saves a second lookup."""
+    rest = shop or await get_shop(inbound_number)
     if not rest:
         return "no_restaurant", None, None
     try:
@@ -410,6 +451,30 @@ async def _mark_sms_sent(order_id):
 
 # Store your BotFather token in an environment variable or paste it here for testing
 TELEGRAM_BOT_TOKEN = os.environ["TELEGRAM_BOT_TOKEN"]
+
+# The token is part of Telegram's request URL, and httpx puts the URL in its INFO request
+# lines and in HTTPStatusError messages. Keep it out of the logs two ways:
+# 1) httpx/httpcore stay quiet below WARNING;
+# 2) a filter on our logger masks the token in any message or traceback we log.
+logging.getLogger("httpx").setLevel(logging.WARNING)
+logging.getLogger("httpcore").setLevel(logging.WARNING)
+
+
+class _RedactTelegramToken(logging.Filter):
+    def filter(self, record: logging.LogRecord) -> bool:
+        if not TELEGRAM_BOT_TOKEN:
+            return True
+        msg = record.getMessage()
+        if TELEGRAM_BOT_TOKEN in msg:
+            record.msg, record.args = msg.replace(TELEGRAM_BOT_TOKEN, "***"), ()
+        if record.exc_info:
+            text = "".join(traceback.format_exception(*record.exc_info))
+            record.exc_text = text.replace(TELEGRAM_BOT_TOKEN, "***").rstrip("\n")
+            record.exc_info = None
+        return True
+
+
+log.addFilter(_RedactTelegramToken())
 
 # Keeps background tasks alive even if the caller hangs up right away
 BACKGROUND_TASKS = set()
@@ -471,11 +536,46 @@ async def _notify_owner_background(channel: str, address: str, sms_text: str, or
     except Exception:
         log.exception("%s alert failed for order %s", channel, order_id)
 
-async def save_order(inbound_number: str, customer_number: str, call_id: str, args: dict) -> str:
+async def _notify_owner(shop_id: int, sms_text: str, order_id: int) -> None:
+    """Background: look up the shop's channels, then alert each one in its own task."""
+    try:
+        communications = await get_shop_communications(shop_id)
+    except Exception:
+        log.exception("Could not load alert channels for order %s", order_id)  # TODO: alert yourself
+        return
+    targets = [c for c in communications if c["channel"] in _ORDER_COMMUNICATION_HANDLERS]
+    if not targets:
+        log.warning("No usable communication channel for shop %s (order %s)", shop_id, order_id)
+        return
+    await asyncio.gather(*(
+        _notify_owner_background(c["channel"], c["address"], sms_text, order_id)
+        for c in targets
+    ))
+
+
+async def save_order(inbound_number: str, customer_number: str, call_id: str, args: dict,
+                     catalog_names=None, shop=None) -> str:
     """Save the order, then text the owner. Returns a short message for the AI.
-    Database work is async so it never blocks live call audio."""
+    Database work is async so it never blocks live call audio.
+
+    Orders with no items, or an item quantity below 1, are refused.
+    catalog_names (normalized menu item names) enables the menu check: an order where no
+    item matches is refused, and partly matching orders are saved with the odd items flagged
+    in the owner's alert.
+    shop (the row loaded at call start, needs 'id' and 'name') avoids a second DB lookup."""
+    items = args.get("items") or []
+    if not items:
+        return "No items in the order. Ask the caller what they would like to order."
+    bad_qty = find_bad_quantities(items)
+    if bad_qty:
+        return ("The quantity is missing or invalid for: " + ", ".join(bad_qty) +
+                ". Ask the caller how many of each they want.")
+    unmatched = find_unmatched_items(items, catalog_names) if catalog_names else []
+    if unmatched and len(unmatched) == len(items):
+        return ("None of these items are on the menu: " + ", ".join(unmatched) +
+                ". Tell the caller and ask what they would like instead.")
     status, rest, order_id = await _insert_order(
-        inbound_number, customer_number, call_id, args
+        inbound_number, customer_number, call_id, args, shop
     )
     if status == "no_restaurant":
         log.error("No restaurant for number %s", inbound_number)
@@ -485,23 +585,11 @@ async def save_order(inbound_number: str, customer_number: str, call_id: str, ar
 
     # Saved first, so an SMS failure never loses the order.
     sms = format_sms(rest["name"], args.get("customer_name"), customer_number,
-                     args.get("order_type"), args.get("items") or [],
-                     args.get("special_instructions"))
-    try:
-
-        communications = await get_communications(rest["id"])
-        targets = [c for c in communications if c["channel"] in _ORDER_COMMUNICATION_HANDLERS]
-
-        if targets:
-            for comm in targets:
-                task = asyncio.create_task(
-                    _notify_owner_background(comm["channel"], comm["address"], sms, order_id))
-                BACKGROUND_TASKS.add(task)
-                task.add_done_callback(BACKGROUND_TASKS.discard)
-        else:
-            log.warning("No usable communication channel for shop %s (order %s)",
-                        rest["id"], order_id)
-    except Exception:
-        log.exception("Owner notification failed for order %s", order_id)  # TODO: alert yourself
+                     args.get("order_type"), items,
+                     args.get("special_instructions"), unmatched)
+    # Not awaited: the alerts (and the channel lookup) must not delay the AI's reply.
+    task = asyncio.create_task(_notify_owner(rest["id"], sms, order_id))
+    BACKGROUND_TASKS.add(task)
+    task.add_done_callback(BACKGROUND_TASKS.discard)
 
     return "Order saved. Tell the customer the restaurant has received it."
