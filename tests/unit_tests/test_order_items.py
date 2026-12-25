@@ -28,13 +28,13 @@ class TestMatching(unittest.TestCase):
 
     def test_sms_flags_unmatched(self):
         items = [{"name": "Mango Lassi", "quantity": 1}, {"name": "Sushi Roll", "quantity": 2}]
-        text = orders.format_sms("Shop", "Ann", "+1", "pickup", items, None, ["Sushi Roll"])
+        text = orders.format_message("Shop", "Ann", "+1", "pickup", items, None, ["Sushi Roll"])
         self.assertIn("CHECK:", text)
         self.assertIn("2 x Sushi Roll [NOT ON YOUR MENU]", text)
         self.assertNotIn("Mango Lassi [NOT", text)
 
     def test_sms_unchanged_when_all_match(self):
-        text = orders.format_sms("Shop", "Ann", "+1", "pickup", [{"name": "Mango Lassi"}], None)
+        text = orders.format_message("Shop", "Ann", "+1", "pickup", [{"name": "Mango Lassi"}], None)
         self.assertNotIn("CHECK", text)
 
 
@@ -77,7 +77,7 @@ class TestSaveOrderMenuCheck(unittest.IsolatedAsyncioTestCase):
 
     def test_sms_quantity_format(self):
         items = [{"name": "A", "quantity": 2.0}, {"name": "B", "quantity": 1.5}]
-        text = orders.format_sms("Shop", "Ann", "+1", "pickup", items, None)
+        text = orders.format_message("Shop", "Ann", "+1", "pickup", items, None)
         self.assertIn("- 2 x A", text)
         self.assertIn("- 1.5 x B", text)
 

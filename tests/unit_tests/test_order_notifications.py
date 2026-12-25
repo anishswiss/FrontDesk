@@ -71,5 +71,40 @@ class TestNotifyOwnerBackground(unittest.IsolatedAsyncioTestCase):
         mark.assert_not_awaited()
 
 
+class TestNotifyMissedOrder(unittest.IsolatedAsyncioTestCase):
+
+    async def _notify(self, comms, handlers, phone="+1555"):
+        with patch.object(orders, "get_shop_communications", AsyncMock(return_value=comms)), \
+             patch.object(orders, "_mark_sms_sent", AsyncMock()) as mark, \
+             patch.dict(orders._ORDER_COMMUNICATION_HANDLERS, handlers, clear=True):
+            orders.notify_missed_order(SHOP, phone)
+            await _drain()
+        return mark
+
+    async def test_alerts_every_channel_without_marking_an_order(self):
+        tg, sms = AsyncMock(), AsyncMock()
+        comms = [{"channel": "telegram", "address": "111"}, {"channel": "sms", "address": "+1222"}]
+        mark = await self._notify(comms, {"telegram": tg, "sms": sms})
+        tg.assert_awaited_once()
+        sms.assert_awaited_once()
+        mark.assert_not_awaited()          # no order row exists for a missed order
+
+    async def test_message_names_shop_and_caller(self):
+        tg = AsyncMock()
+        await self._notify([{"channel": "telegram", "address": "111"}], {"telegram": tg})
+        text = tg.await_args.args[1]
+        self.assertIn("Test Shop", text)
+        self.assertIn("+1555", text)
+
+    async def test_missing_caller_number(self):
+        tg = AsyncMock()
+        await self._notify([{"channel": "telegram", "address": "111"}], {"telegram": tg}, phone=None)
+        self.assertIn("no number", tg.await_args.args[1])
+
+    async def test_failed_send_does_not_raise(self):
+        tg = AsyncMock(side_effect=RuntimeError("boom"))
+        await self._notify([{"channel": "telegram", "address": "111"}], {"telegram": tg})
+
+
 if __name__ == "__main__":
     unittest.main()

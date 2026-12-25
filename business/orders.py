@@ -425,7 +425,7 @@ def _show_quantity(value) -> str:
     return str(value) if q is None else f"{q:g}"
 
 
-def format_sms(restaurant_name, customer_name, phone, order_type, items, notes, unmatched=()):
+def format_message(restaurant_name, customer_name, phone, order_type, items, notes, unmatched=()):
     lines = [f"New order for {restaurant_name}"]
     lines.append(f"Customer: {customer_name or 'Unknown'} ({phone or 'no number'})")
     lines.append(f"Type: {order_type or 'not specified'}")
@@ -535,15 +535,17 @@ _ORDER_COMMUNICATION_HANDLERS = {
     "sms": send_sms_message,
 }
 
-async def _notify_owner_background(channel: str, address: str, sms_text: str, order_id: int) -> None:
-    """Runs in the background so the AI voice agent replies immediately."""
+async def _notify_owner_background(channel: str, address: str, sms_text: str, order_id=None) -> None:
+    """Runs in the background so the AI voice agent replies immediately.
+    order_id is None for alerts that have no order row (missed-order alerts)."""
     handler = _ORDER_COMMUNICATION_HANDLERS.get(channel)
     if handler is None:
         log.warning("No handler for channel %r (order %s)", channel, order_id)
         return
     try:
         await handler(address, sms_text)
-        await _mark_sms_sent(order_id)
+        if order_id is not None:
+            await _mark_sms_sent(order_id)
         log.info("%s alert sent for order %s", channel, order_id)
     except httpx.HTTPStatusError as e:
         log.error("%s alert failed for order %s: HTTP %s: %s",
@@ -554,7 +556,7 @@ async def _notify_owner_background(channel: str, address: str, sms_text: str, or
     except Exception:
         log.exception("%s alert failed for order %s", channel, order_id)
 
-async def _notify_owner(shop_id: int, sms_text: str, order_id: int) -> None:
+async def _notify_owner(shop_id: int, message_text: str, order_id=None) -> None:
     """Background: look up the shop's channels, then alert each one in its own task."""
     try:
         communications = await get_shop_communications(shop_id)
@@ -566,9 +568,18 @@ async def _notify_owner(shop_id: int, sms_text: str, order_id: int) -> None:
         log.warning("No usable communication channel for shop %s (order %s)", shop_id, order_id)
         return
     await asyncio.gather(*(
-        _notify_owner_background(c["channel"], c["address"], sms_text, order_id)
+        _notify_owner_background(c["channel"], c["address"], message_text, order_id)
         for c in targets
     ))
+
+
+def notify_missed_order(shop: dict, customer_phone) -> None:
+    """The caller spoke but hung up before ordering: tell the owner, in the background."""
+    text = (f"Missed order attempt for {shop['name']}\n"
+            f"Caller: {customer_phone or 'no number'} hung up before placing an order.")
+    task = asyncio.create_task(_notify_owner(shop["id"], text))
+    BACKGROUND_TASKS.add(task)
+    task.add_done_callback(BACKGROUND_TASKS.discard)
 
 
 async def save_order(inbound_number: str, customer_number: str, call_id: str, args: dict,
@@ -602,11 +613,11 @@ async def save_order(inbound_number: str, customer_number: str, call_id: str, ar
         return "This order was already submitted."
 
     # Saved first, so an SMS failure never loses the order.
-    sms = format_sms(rest["name"], args.get("customer_name"), customer_number,
-                     args.get("order_type"), items,
-                     args.get("special_instructions"), unmatched)
+    message = format_message(rest["name"], args.get("customer_name"), customer_number,
+                             args.get("order_type"), items,
+                             args.get("special_instructions"), unmatched)
     # Not awaited: the alerts (and the channel lookup) must not delay the AI's reply.
-    task = asyncio.create_task(_notify_owner(rest["id"], sms, order_id))
+    task = asyncio.create_task(_notify_owner(rest["id"], message, order_id))
     BACKGROUND_TASKS.add(task)
     task.add_done_callback(BACKGROUND_TASKS.discard)
 

@@ -101,6 +101,7 @@ class CallTracker:
                 outcome = "unknown_number"
             else:
                 outcome = "hung_up" if self.caller_spoke else "no_speech"
+        self.outcome = outcome
         ended_at = datetime.now(timezone.utc)
         return {
             "call_sid": self.call_sid, "shop_id": self.shop_id,

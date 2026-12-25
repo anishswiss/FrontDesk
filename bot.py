@@ -55,7 +55,7 @@ from pipecat.transports.websocket.fastapi import (
 )
 from pipecat.workers.runner import WorkerRunner
 
-from business.orders import get_active_prompt, get_shop_with_menu_text, save_order
+from business.orders import get_active_prompt, get_shop_with_menu_text, save_order, notify_missed_order
 from business.shop_config import APOLOGY_LINE, get_voice_profile
 from pipecat.transcriptions.language import Language
 from business.phrase_cache import audio_to_frames, get_phrase_audio
@@ -64,7 +64,16 @@ from business.call_log import CallTracker, save_call
 from business.idle_policy import HANG_UP_SILENT, REPROMPT, IdlePolicy
 from business.telemetry import call_span, setup_telemetry
 
-CLOSING_LINE = "Your order has been received by the restaurant. Thank you, goodbye."
+def shop_noun(shop) -> str:
+    """What to call the business when speaking: its type ('restaurant', 'grocery', ...)."""
+    return ((shop or {}).get("type") or "shop").strip().lower()
+
+
+def closing_line(shop) -> str:
+    return f"Your order has been received by the {shop_noun(shop)}. Thank you, goodbye."
+
+
+
 # A call that runs this long is stuck or abusive (a normal order takes a few minutes):
 # say goodbye and hang up so it stops costing STT, TTS and LLM time. 0 turns the limit off.
 MAX_CALL_SECS = int(os.getenv("MAX_CALL_SECS", "600"))
@@ -91,7 +100,7 @@ TURN_STOP_SECS = 0.8
 # What the AI is allowed to submit once the customer confirms the order.
 ORDER_TOOL = FunctionSchema(
     name="submit_order",
-    description="Submit the customer's confirmed order to the restaurant. "
+    description="Submit the customer's confirmed order to the shop. "
                 "Call this only after reading the order back and the customer confirmed.",
     properties={
         "customer_name": {"type": "string"},
@@ -145,7 +154,7 @@ Exception: if a name or dish was unclear, briefly check it.
 When everything is collected, read the full order back ONCE in a compact way
 (for example: two masala dosa, one mango lassi, pickup for Ravi) and ask if it is right.
 Only after they confirm, call submit_order. Do not say anything after it succeeds.
-If asked something you do not know (hours, address, allergies), say the restaurant
+If asked something you do not know (hours, address, allergies), say the {shop_noun(restaurant)}
 will follow up. Keep every reply to one or two short sentences."""
 
 
@@ -190,11 +199,12 @@ async def run_bot(transport, restaurant, menu_text, catalog_names, inbound_numbe
         tracker.stage("confirming")
         result = await save_order(inbound_number, customer_number, call_sid, params.arguments, catalog_names, restaurant)
         tracker.record_submit(result)
-        closing = await get_phrase_audio(CLOSING_LINE, voice_id, tts_language) if result.startswith("Order saved") else None
+        closing_text = closing_line(restaurant)
+        closing = await get_phrase_audio(closing_text, voice_id, tts_language) if result.startswith("Order saved") else None
         if closing:
             # Play the pre-recorded closing line instead of paying for TTS, and skip the LLM turn.
             await task.queue_frames(audio_to_frames(closing))
-            context.add_message({"role": "assistant", "content": CLOSING_LINE})
+            context.add_message({"role": "assistant", "content": closing_text})
             await params.result_callback(
                 {"result": result}, properties=FunctionCallResultProperties(run_llm=False)
             )
@@ -266,7 +276,7 @@ async def run_bot(transport, restaurant, menu_text, catalog_names, inbound_numbe
         short_name = restaurant["name"].split("|")[0].strip()
         greeting = (
             f"Hello, this is the automated assistant for {short_name}. "
-            "The restaurant is busy right now, but I can take your order. "
+            f"The {shop_noun(restaurant)} is busy right now, but I can take your order. "
             "May I have your name, please?"
         )
     else:  # number NOT in your database, or the database could not be reached
@@ -333,6 +343,7 @@ async def bot(runner_args: RunnerArguments):
     stream_sid = call_data["stream_id"]
 
     tracker = CallTracker(call_sid)
+    restaurant = customer_number = None   # read in finally even if call setup fails
     try:
         with call_span("call", {"call.sid": call_sid}):
             # Twilio's stream start message has no To/From, so ask Twilio's REST API.
@@ -373,6 +384,8 @@ async def bot(runner_args: RunnerArguments):
         raise
     finally:
         await save_call(tracker)   # never raises; a failed log write must not affect the call
+        if restaurant and tracker.outcome == "hung_up" and tracker.last_stage == "collecting":
+            notify_missed_order(restaurant, customer_number)   # background task, never blocks
 
 
 if __name__ == "__main__":
