@@ -1,4 +1,4 @@
-"""Tests for the retry inside business.orders.conn(), using a fake pool (no database)."""
+"""Tests for the retry inside business.db.conn(), using a fake pool (no database)."""
 import unittest
 from contextlib import asynccontextmanager
 from unittest.mock import AsyncMock, patch
@@ -6,7 +6,7 @@ from unittest.mock import AsyncMock, patch
 import psycopg
 from psycopg_pool import PoolTimeout
 
-import business.orders as orders
+import business.db as db
 
 
 class FakePool:
@@ -35,14 +35,14 @@ class FakePool:
 class TestConnRetry(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         # no real sleeping between attempts
-        patcher = patch("business.orders.asyncio.sleep", new=AsyncMock())
+        patcher = patch("business.db.asyncio.sleep", new=AsyncMock())
         patcher.start()
         self.addCleanup(patcher.stop)
 
     async def _use(self, pool):
-        with patch("business.orders.get_pool", new=AsyncMock(return_value=pool)):
+        with patch("business.db.get_pool", new=AsyncMock(return_value=pool)):
             ran = 0
-            async with orders.conn() as c:
+            async with db.conn() as c:
                 ran += 1
                 self.assertEqual(c, "FAKE-CONN")
             return ran
@@ -54,21 +54,21 @@ class TestConnRetry(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(pool.events, ["commit", "returned"])
 
     async def test_recovers_after_failures(self):
-        pool = FakePool(failures=orders.DB_ACQUIRE_ATTEMPTS - 1)
+        pool = FakePool(failures=db.DB_ACQUIRE_ATTEMPTS - 1)
         self.assertEqual(await self._use(pool), 1)              # caller's block ran once
-        self.assertEqual(pool.attempts, orders.DB_ACQUIRE_ATTEMPTS)
+        self.assertEqual(pool.attempts, db.DB_ACQUIRE_ATTEMPTS)
 
     async def test_gives_up_after_last_attempt(self):
         pool = FakePool(failures=99)
         with self.assertRaises(psycopg.OperationalError):
             await self._use(pool)
-        self.assertEqual(pool.attempts, orders.DB_ACQUIRE_ATTEMPTS)
+        self.assertEqual(pool.attempts, db.DB_ACQUIRE_ATTEMPTS)
 
     async def test_error_in_caller_block_rolls_back_and_is_not_retried(self):
         pool = FakePool(failures=0)
-        with patch("business.orders.get_pool", new=AsyncMock(return_value=pool)):
+        with patch("business.db.get_pool", new=AsyncMock(return_value=pool)):
             with self.assertRaises(ValueError):
-                async with orders.conn():
+                async with db.conn():
                     raise ValueError("query failed")
         self.assertEqual(pool.attempts, 1)                      # not retried
         self.assertEqual(pool.events, ["rollback", "returned"])

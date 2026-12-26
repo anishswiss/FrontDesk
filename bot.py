@@ -55,7 +55,11 @@ from pipecat.transports.websocket.fastapi import (
 )
 from pipecat.workers.runner import WorkerRunner
 
-from business.orders import get_active_prompt, get_shop_with_menu_text, save_order, notify_missed_order
+from business.menu import get_shop_with_menu_text
+from business.notifications import notify_missed_order
+from business.order_repo import _get_orders
+from business.orders import save_order
+from business.shops import get_active_prompt
 from business.shop_config import APOLOGY_LINE, get_voice_profile
 from pipecat.transcriptions.language import Language
 from business.phrase_cache import audio_to_frames, get_phrase_audio
@@ -123,19 +127,19 @@ ORDER_TOOL = FunctionSchema(
 )
 
 
-def build_prompt(restaurant, menu_text, custom_prompt=None) -> str:
-    if menu_text is None and restaurant["menu"] is None:  # unknown number: fail politely
+def build_prompt(shop, menu_text, previous_orders, custom_prompt=None) -> str:
+    if menu_text is None and shop["menu"] is None:  # unknown number: fail politely
         return (
             "You are an automated phone assistant. Apologize that you cannot take "
             "orders right now, ask the caller to try again later, and say goodbye."
         )
-    menu_text = menu_text or restaurant["menu"]
+    menu_text = menu_text or shop["menu"]
     if custom_prompt:  # active prompt from the shop_prompts table
         return (custom_prompt
-                .replace("{shop_name}", restaurant["name"])
+                .replace("{shop_name}", shop["name"])
                 .replace("{menu}", menu_text))
-    kind = f"{(restaurant.get('ethnicity') or '').title()} {restaurant.get('type') or 'shop'}".strip()
-    return f"""You are the automated phone assistant for a {kind} : {restaurant['name']}.
+    kind = f"{(shop.get('ethnicity') or '').title()} {shop.get('type') or 'shop'}".strip()
+    return f"""You are the automated phone assistant for a {kind} : {shop['name']}.
 The shop is busy and cannot answer, so you take orders for them.
 Your words are spoken aloud: use short sentences, no lists, no special characters.
 
@@ -154,16 +158,17 @@ Exception: if a name or dish was unclear, briefly check it.
 When everything is collected, read the full order back ONCE in a compact way
 (for example: two masala dosa, one mango lassi, pickup for Ravi) and ask if it is right.
 Only after they confirm, call submit_order. Do not say anything after it succeeds.
-If asked something you do not know (hours, address, allergies), say the {shop_noun(restaurant)}
+If asked something you do not know (hours, address, allergies), say the {shop_noun(shop)}
 will follow up. Keep every reply to one or two short sentences."""
 
 
-async def run_bot(transport, restaurant, menu_text, catalog_names, inbound_number, customer_number, call_sid,
+async def run_bot(transport, shop, menu_text, catalog_names, inbound_number, customer_number, call_sid,
                   tracker):
 
-    # restaurant is None when the shop couldn't be loaded (unknown number or DB down):
+    get_orders_task = asyncio.create_task(_get_orders(inbound_number, customer_number))
+    # shop is None when the shop couldn't be loaded (unknown number or DB down):
     # then we only play the apology below, using the default voice.
-    shop = restaurant or {}
+    shop = shop or {}
     menu_keyterms = shop.get("speech_hints") or []
 
     profile = get_voice_profile(shop)   # STT/TTS language and voice from the shop's ethnicity
@@ -171,7 +176,7 @@ async def run_bot(transport, restaurant, menu_text, catalog_names, inbound_numbe
     tts_language = profile["tts_language"]
 
     try:
-        custom_prompt = await get_active_prompt(restaurant["id"]) if restaurant else None
+        custom_prompt = await get_active_prompt(shop["id"]) if shop else None
     except Exception as e:
         logger.error(f"Error fetching active prompt for {inbound_number}: {e}")
         custom_prompt = None
@@ -197,9 +202,9 @@ async def run_bot(transport, restaurant, menu_text, catalog_names, inbound_numbe
     async def submit_order(params: FunctionCallParams):
         logger.info(f"Call {call_sid}: submitting order")
         tracker.stage("confirming")
-        result = await save_order(inbound_number, customer_number, call_sid, params.arguments, catalog_names, restaurant)
+        result = await save_order(inbound_number, customer_number, call_sid, params.arguments, catalog_names, shop=shop)
         tracker.record_submit(result)
-        closing_text = closing_line(restaurant)
+        closing_text = closing_line(shop)
         closing = await get_phrase_audio(closing_text, voice_id, tts_language) if result.startswith("Order saved") else None
         if closing:
             # Play the pre-recorded closing line instead of paying for TTS, and skip the LLM turn.
@@ -213,9 +218,10 @@ async def run_bot(transport, restaurant, menu_text, catalog_names, inbound_numbe
 
     llm.register_function("submit_order", submit_order)
 
+    previous_orders = await get_orders_task
     messages = [
         {"role": "system",
-         "content": build_prompt(restaurant, menu_text, custom_prompt) if restaurant else ""}
+         "content": build_prompt(shop, menu_text, previous_orders, custom_prompt) if shop else ""}
     ]
     context = LLMContext(messages, ToolsSchema(standard_tools=[ORDER_TOOL]))
     user_aggregator, assistant_aggregator = LLMContextAggregatorPair(
@@ -272,11 +278,11 @@ async def run_bot(transport, restaurant, menu_text, catalog_names, inbound_numbe
         additional_span_attributes={"shop.id": shop.get("id"), "call.inbound_number": inbound_number},
     )
 
-    if restaurant: # number found in your database
-        short_name = restaurant["name"].split("|")[0].strip()
+    if shop: # number found in your database
+        short_name = shop["name"].split("|")[0].strip()
         greeting = (
             f"Hello, this is the automated assistant for {short_name}. "
-            f"The {shop_noun(restaurant)} is busy right now, but I can take your order. "
+            f"The {shop_noun(shop)} is busy right now, but I can take your order. "
             "May I have your name, please?"
         )
     else:  # number NOT in your database, or the database could not be reached
@@ -305,10 +311,10 @@ async def run_bot(transport, restaurant, menu_text, catalog_names, inbound_numbe
     async def on_connected(transport, client):
         nonlocal limit_timer
         tracker.stage("greeting")
-        if MAX_CALL_SECS > 0 and restaurant:
+        if MAX_CALL_SECS > 0 and shop:
             limit_timer = asyncio.create_task(end_call_at_time_limit())
         cached = await get_phrase_audio(greeting, voice_id, tts_language)
-        if restaurant:
+        if shop:
             if cached:
                 context.add_message({"role": "assistant", "content": greeting})
                 await task.queue_frames(audio_to_frames(cached))
@@ -343,7 +349,7 @@ async def bot(runner_args: RunnerArguments):
     stream_sid = call_data["stream_id"]
 
     tracker = CallTracker(call_sid)
-    restaurant = customer_number = None   # read in finally even if call setup fails
+    shop = customer_number = None   # read in finally even if call setup fails
     try:
         with call_span("call", {"call.sid": call_sid}):
             # Twilio's stream start message has no To/From, so ask Twilio's REST API.
@@ -354,11 +360,11 @@ async def bot(runner_args: RunnerArguments):
             logger.info(f"Call {call_sid}: to={inbound_number} from={customer_number}")
 
             try :
-                restaurant, menu_text, catalog_names = await get_shop_with_menu_text(inbound_number)
+                shop, menu_text, catalog_names = await get_shop_with_menu_text(inbound_number)
             except Exception as e:
                 logger.error(f"Error fetching shop for {inbound_number}: {e}")
                 tracker.error = f"shop lookup failed: {e!r}"[:500]
-                restaurant, menu_text, catalog_names = None, None, set()
+                shop, menu_text, catalog_names = None, None, set()
 
             serializer = TwilioFrameSerializer(
                 stream_sid=stream_sid,
@@ -375,17 +381,17 @@ async def bot(runner_args: RunnerArguments):
                     serializer=serializer,
                 ),
             )
-            tracker.shop_id = restaurant["id"] if restaurant else None
-            tracker.unknown_number = restaurant is None and tracker.error is None
-            await run_bot(transport, restaurant, menu_text, catalog_names, inbound_number, customer_number, call_sid,
+            tracker.shop_id = shop["id"] if shop else None
+            tracker.unknown_number = shop is None and tracker.error is None
+            await run_bot(transport, shop, menu_text, catalog_names, inbound_number, customer_number, call_sid,
                           tracker)
     except Exception as e:
         tracker.fail(e)
         raise
     finally:
         await save_call(tracker)   # never raises; a failed log write must not affect the call
-        if restaurant and tracker.outcome == "hung_up" and tracker.last_stage == "collecting":
-            notify_missed_order(restaurant, customer_number)   # background task, never blocks
+        if shop and tracker.outcome == "hung_up" and tracker.last_stage == "collecting":
+            notify_missed_order(shop, customer_number)   # background task, never blocks
 
 
 if __name__ == "__main__":

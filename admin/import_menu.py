@@ -355,7 +355,7 @@ def preview(items, limit=60):
 
 
 async def get_restaurant_or_exit(number):
-    from business.orders import get_shop
+    from business.shops import get_shop
 
     rest = await get_shop(number)
     if not rest:
@@ -379,7 +379,7 @@ async def finish(items, args):
         if input(f"\nSave {len(items)} items for {rest['name']}? [y/N] ").strip().lower() != "y":
             print("Cancelled. Nothing saved.")
             return
-    from business.orders import save_menu_items
+    from business.menu import save_menu_items
 
     result = await save_menu_items(rest["id"], items, deactivate_missing=args.deactivate_missing)
     print(f"Saved for {rest['name']}: {result}")
@@ -389,7 +389,7 @@ def main():
     # psycopg's async mode can't run on Windows' default ProactorEventLoop.
     if sys.platform == "win32":
         asyncio.set_event_loop_policy(asyncio.WindowsSelectorEventLoopPolicy())
-    from business.orders import close_pool
+    from business.db import close_pool
 
     async def run():
         try:
@@ -435,7 +435,7 @@ async def amain():
     elif args.cmd == "csv":
         await finish(csv_items(args.path), args)
     elif args.cmd == "export":
-        from business.orders import get_menu_rows
+        from business.menu import get_menu_rows
 
         rest = await get_restaurant_or_exit(args.restaurant)
         rows = await get_menu_rows(rest["id"])
@@ -443,7 +443,7 @@ async def amain():
                               "description": r["description"], "price_cents": r["price_cents"],
                               "available": bool(r["available"])} for r in rows])
     elif args.cmd == "show":
-        from business.orders import get_menu_text
+        from business.menu import get_menu_text
 
         rest = await get_restaurant_or_exit(args.restaurant)
         print(await get_menu_text(rest["id"]) or "(no menu items saved)")

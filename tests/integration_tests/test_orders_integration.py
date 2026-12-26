@@ -1,4 +1,6 @@
-from business.orders import get_shop, get_menu_text, _notify_owner_background, get_shop_with_menu_text, get_shop_communications
+from business.shops import get_shop, get_shop_communications
+from business.menu import get_menu_text, get_shop_with_menu_text
+from business.notifications import _notify_owner_background
 
 import os
 import unittest

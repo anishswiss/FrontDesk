@@ -10,10 +10,10 @@ from datetime import datetime, timezone
 
 from loguru import logger
 
-from business.orders import S, conn
+from business.db import S, conn
 from business.telemetry import add_event
 
-# Results of save_order() that mean the order was refused (not saved); see orders.save_order.
+# Results of save_order() that mean the order was refused (not saved); see business/orders.py save_order.
 _REFUSED = {
     "None of these items": "no_menu_match",
     "No items": "no_items",

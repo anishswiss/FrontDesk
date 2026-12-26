@@ -11,7 +11,7 @@ for f in sql/tables/*.sql; do psql "$DATABASE_URL" -f "$f"; done
 ```
 
 All tables live in the `"FrontDesk"` schema, not `public`, and every table name here and in
-`business/orders.py` is qualified with it. (Neon's pooled connection rejects a `search_path`
+`business/` is qualified with it. (Neon's pooled connection rejects a `search_path`
 connection option, so the code qualifies names instead.) To use another schema name, set
 `DB_SCHEMA` in `.env` and update these files.
 
@@ -25,5 +25,5 @@ FROM pg_constraint WHERE connamespace = '"FrontDesk"'::regnamespace ORDER BY 1, 
 SELECT tablename, indexdef FROM pg_indexes WHERE schemaname = 'FrontDesk' ORDER BY 1, 2;
 ```
 
-`init_db()` in `business/orders.py` still creates the same tables from its `SCHEMA` list.
+`init_db()` in `business/schema.py` still creates the same tables from its `SCHEMA` list.
 When you change a table, update both that list and the matching file here.

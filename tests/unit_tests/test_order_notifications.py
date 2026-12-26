@@ -1,8 +1,9 @@
-"""Unit tests for owner-notification dispatch in business.orders (no DB, no network)."""
+"""Unit tests for owner-notification dispatch in business.notifications / save_order (no DB, no network)."""
 import asyncio
 import unittest
 from unittest.mock import AsyncMock, patch
 
+import business.notifications as notifications
 import business.orders as orders
 
 SHOP = {"id": 7, "name": "Test Shop"}
@@ -10,17 +11,17 @@ SHOP = {"id": 7, "name": "Test Shop"}
 
 async def _drain():
     """Wait for the background notification tasks save_order starts."""
-    while orders.BACKGROUND_TASKS:
-        await asyncio.gather(*list(orders.BACKGROUND_TASKS))
+    while notifications.BACKGROUND_TASKS:
+        await asyncio.gather(*list(notifications.BACKGROUND_TASKS))
 
 
 class TestSaveOrderNotifications(unittest.IsolatedAsyncioTestCase):
 
     async def _save(self, comms, handlers):
         with patch.object(orders, "_insert_order", AsyncMock(return_value=("ok", SHOP, 99))), \
-             patch.object(orders, "get_shop_communications", AsyncMock(return_value=comms)), \
-             patch.object(orders, "_mark_sms_sent", AsyncMock()) as mark, \
-             patch.dict(orders._ORDER_COMMUNICATION_HANDLERS, handlers, clear=True):
+             patch.object(notifications, "get_shop_communications", AsyncMock(return_value=comms)), \
+             patch.object(notifications, "_mark_sms_sent", AsyncMock()) as mark, \
+             patch.dict(notifications._ORDER_COMMUNICATION_HANDLERS, handlers, clear=True):
             result = await orders.save_order("+1000", "+1555", "call-1", {"items": [{"name": "Tea", "quantity": 1}]})
             await _drain()
         return result, mark
@@ -66,18 +67,18 @@ class TestSaveOrderNotifications(unittest.IsolatedAsyncioTestCase):
 class TestNotifyOwnerBackground(unittest.IsolatedAsyncioTestCase):
 
     async def test_unknown_channel_returns_quietly(self):
-        with patch.object(orders, "_mark_sms_sent", AsyncMock()) as mark:
-            await orders._notify_owner_background("fax", "123", "hi", 1)
+        with patch.object(notifications, "_mark_sms_sent", AsyncMock()) as mark:
+            await notifications._notify_owner_background("fax", "123", "hi", 1)
         mark.assert_not_awaited()
 
 
 class TestNotifyMissedOrder(unittest.IsolatedAsyncioTestCase):
 
     async def _notify(self, comms, handlers, phone="+1555"):
-        with patch.object(orders, "get_shop_communications", AsyncMock(return_value=comms)), \
-             patch.object(orders, "_mark_sms_sent", AsyncMock()) as mark, \
-             patch.dict(orders._ORDER_COMMUNICATION_HANDLERS, handlers, clear=True):
-            orders.notify_missed_order(SHOP, phone)
+        with patch.object(notifications, "get_shop_communications", AsyncMock(return_value=comms)), \
+             patch.object(notifications, "_mark_sms_sent", AsyncMock()) as mark, \
+             patch.dict(notifications._ORDER_COMMUNICATION_HANDLERS, handlers, clear=True):
+            notifications.notify_missed_order(SHOP, phone)
             await _drain()
         return mark
 

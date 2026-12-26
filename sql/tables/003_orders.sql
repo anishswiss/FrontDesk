@@ -9,5 +9,11 @@ CREATE TABLE IF NOT EXISTS "FrontDesk".orders (
     items_json JSONB NOT NULL,
     notes TEXT,
     sms_sent BOOLEAN NOT NULL DEFAULT FALSE,   -- owner alert delivered
-    created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    completed_at TIMESTAMPTZ                   -- NULL = still open; set when the owner completes it
 );
+
+-- Finds a caller's open order quickly (a repeat caller changing their order).
+CREATE INDEX IF NOT EXISTS orders_open_by_caller
+    ON "FrontDesk".orders (shop_id, customer_phone, created_at DESC)
+    WHERE completed_at IS NULL;
